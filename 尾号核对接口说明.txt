@@ -1,0 +1,76 @@
+第三种：独立银行卡尾号核对
+
+读取任务指定账户的卡片列表，按末四位定位唯一目标卡，再点击该卡自己的三个点一次，
+等待 aria-controls 关联的菜单及菜单项可见，再点击该菜单中的 Set as default 一次。
+等待匹配目标末四位的 Update payment method 确认弹窗出现，确认按钮启用后点击其中的
+Set as default 一次。随后最多等待 120 秒，确认目标卡的成功提示出现后，
+等待其中 Done 启用并点击一次，再最多等待 120 秒确认原成功弹窗关闭。
+随后最多等待 120 秒核查本任务账户：目标尾号唯一、目标卡有 Default、其他卡均无 Default，
+全部满足才判定设置默认卡成功。保留环境和页面。不要求有效期，也不删除卡。
+同尾号对应多个卡位时停止待核查，不操作其他卡位的菜单。
+末四位匹配不能证明两张完整卡号相同。
+
+手动测试（当前账户，目标末四位可自行替换）：
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\启动尾号核对测试.ps1" --last4 2634
+可加 --account-id <code> --bm-code <bm_code> --environment-id <环境ID>。
+不加 --last4 时，从 run_bank_card_test.py 顶部 TEST_PUSH 的 card_no 提取末四位。
+卡号、CVV、有效期可在 TEST_PUSH 中一起修改；这些字段以明文保存在本地代码中，不写入流程日志。
+仅当 TEST_PUSH 中完全没有上述三项时，才兼容读取旧的本机加密测试卡文件。
+测试退出码：0=目标默认卡已通过最终核查；2=未匹配；1=待核查/未完成。
+最终核查失败不重新打开菜单或提交设置，保持待核查。
+测试日志：logs\bank-card-check-test.log。
+
+独立服务启动：
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\启动尾号核对接口.ps1"
+默认监听 127.0.0.1:8001，一个进程包含接收接口与单个后台消费者。
+可用 --port 改端口、--config-dir 指定鉴权配置目录。
+默认只读取原 Webhook接口配置 的域名、白名单、Bearer 与 AES 配置。
+不启动或重启原审批服务、消费者、隧道，不更改原 /api/push。
+
+接口（需配置公网隧道路由后才能从公网访问）：
+POST /api/card-check
+Content-Type: application/json
+Authorization: Bearer <现有调用密钥>
+沿用 AES-GCM: 外层 {"data":"Base64(12字节IV + 密文 + 16字节tag)"}。
+加密前的业务对象示例（全部为示意数据）：
+{"request_id":"card-check-example-001","event":"card_check","data":{"code":"123","bm_code":"456","environment_ids":["example-environment"],"card_last4":"2634"}}
+可用 card_no 替代 card_last4；服务器只提取末四位，忽略 CVV、有效期、地址等字段。
+两者同时提供时必须相符。id 可选。environment_ids 按顺序读取，匹配即停止。
+同 request_id 的同核对数据去重；不同核对数据返回 409。
+HTTP 202 / code=accepted 只表示任务已持久化，不表示核对成功。
+返回 receipt_id、status 和 result_url；浏览器读取在后台执行。
+
+GET /api/card-check/<receipt_id>（同样要求鉴权和来源白名单）
+status：pending / processing / default_verified / not_matched / needs_review。
+default_verified 表示目标尾号唯一、设置已提交、Done 已关闭，目标卡带 Default，
+其他卡的 Default 标记已全部消失；设置默认卡完成。
+result.matched：true=尾号存在；false=未匹配；null=读取结果无法确认。
+result.menu_opened=true 表示关联菜单曾确认展开。
+result.default_menu_clicked=true 表示菜单项已点击；confirmation_ready=true 表示目标弹窗已出现。
+result.confirmation_clicked=true 表示确认按钮已点击；default_success_ready=true 表示目标成功提示已出现。
+result.done_clicked=true 表示 Done 已点击；success_closed=true 表示原成功弹窗已确认关闭。
+result.default_confirmed=true 表示最终默认卡状态已通过核查。
+result.target_is_default=true、default_count=1、other_default_count=0 为最终核查结果。
+若 needs_review 且 success_closed=true，表示 Done 已关闭但最终标记未通过核查。
+done_click_attempted=true 仅表示已尝试点击，不能证明弹窗已关闭。
+confirmation_click_attempted=true 只表示已尝试提交，若结果待核查，不能视为成功。
+查询 success=true 只表示查询完成；尾号存在也可能因为菜单异常而 needs_review。
+早期已完成的 matched、menu_opened、default_confirmation_ready、default_success_ready 或 default_done_closed 状态保持原阶段含义，
+不会自动继续或重新操作这些旧任务。
+当前没有调用审批回传接口；独立结果回传地址尚未指定，结果通过 GET 查询。
+
+新数据库：work\billing_card_check\tasks.sqlite3，仅保存末四位及账户/环境等核对参数。
+服务日志：logs\billing-card-check.log，不记录请求原文、卡号、CVV、密钥或验证码。
+排队期间持久化。三个点点击前记录 menu_attempted，菜单项点击前记录 default_attempted，
+确认弹窗点击前记录 confirmation_attempted，Done 点击前记录 done_attempted；
+点击后超时不重试、不切换环境。
+已记录点击的任务若进程中断，重启时标记 needs_review，不自动重新执行。
+其余未完成读取可恢复。进程锁确保只有一个消费者。
+审批占用同环境时延后读取；审批数据库只读，不修改旧任务。
+浏览器连接失败不重启或关闭环境。为第三种新建独立页，保留原有页面。
+卡尾号出现后定位卡位并打开菜单。未出现最多观察 120 秒；列表无法确认时待核查。
+按钮启用、所属菜单加载、确认弹窗、成功提示、Done 后关闭及最终 Default 核查各最多等待 120 秒，点击不会重复。
+
+部署边界：这次只新增文件，未修改现有 Cloudflare 配置，也未启动新服务。
+公网同域名路径 /api/card-check 及 /api/card-check/* 需路由至 http://127.0.0.1:8001，
+原 /api/push 保持路由至原 8000 服务；未配置新路由时不要把新请求发送到原 /api/push。

@@ -1,0 +1,30 @@
+# Runtime data and local tools
+/work/
+/logs/
+/.idea/
+/.venv-webhook/
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local authentication, browser/card data, and databases
+.env
+.env.*
+!.env.example
+*.sqlite3*
+*.db
+*.db-*
+*.dpapi
+*.pem
+*.key
+*.pfx
+*.p12
+调用密钥.txt
+AES密钥.txt
+服务配置.json
+访问白名单.txt
+1.json
