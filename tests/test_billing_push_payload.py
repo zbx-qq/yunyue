@@ -20,20 +20,23 @@ from billing_location import BillingLocationReview, location_targets, timezone_o
 from billing_business_info import business_info_targets
 from billing_card_details import card_details_targets
 
-stub = types.ModuleType("automation")
+stub = types.ModuleType("shared.adspower")
 stub.connect_environment = Mock(side_effect=AssertionError("禁止连接真实环境"))
-spec = importlib.util.spec_from_file_location("offline_push_binding", PROJECT / "bank_card_binding_test.py")
+spec = importlib.util.spec_from_file_location("offline_push_binding", PROJECT / "billing/binding.py")
 binding = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules, {"automation": stub}):
+with patch.dict(sys.modules, {"shared.adspower": stub}):
     spec.loader.exec_module(binding)
-spec = importlib.util.spec_from_file_location("offline_manual_binding", PROJECT / "run_bank_card_test.py")
+spec = importlib.util.spec_from_file_location("offline_manual_binding", PROJECT / "billing/manual.py")
 manual = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules, {"bank_card_binding_test": binding}):
+with patch.dict(sys.modules, {"billing.binding": binding}):
     spec.loader.exec_module(manual)
 
 
 class PushPayloadTests(unittest.TestCase):
     def setUp(self):
+        # 手动入口关闭日志是进程级设置；不能影响其他测试的日志断言。
+        disabled = manual.logging.root.manager.disable
+        self.addCleanup(manual.logging.disable, disabled)
         # 现有兼容测试走旧存储分支；不把本机真实卡数据传给测试流程。
         test_config = {
             key: value for key, value in manual.TEST_PUSH.items()
@@ -201,7 +204,7 @@ class PushPayloadTests(unittest.TestCase):
         for arguments, expected_tail in (([], local_card["card_no"][-4:]),
                                          (["--last4", "2222"], "2222")):
             with self.subTest(arguments=arguments), \
-                    patch.dict(sys.modules, {"run_bank_card_test": manual}), \
+                    patch.dict(sys.modules, {"billing.manual": manual}), \
                     patch.object(manual, "TEST_PUSH", {**manual.TEST_PUSH, **local_card}), \
                     patch.object(manual, "load_test_card_data") as old_storage, \
                     patch.object(third, "enable_file_logging", return_value=Path("offline-test.log")), \

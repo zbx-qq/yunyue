@@ -173,7 +173,7 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(self.count(), 0)
 
     def test_authentication_precedes_decryption(self):
-        with patch("webhook_server.decrypt_payload") as decrypt:
+        with patch("shared.webhook_access.decrypt_payload") as decrypt:
             self.assertEqual(self.post(self.encrypted(), headers={**self.headers, "Authorization": "Bearer invalid"}).status_code, 401)
             decrypt.assert_not_called()
         self.assertEqual(self.count(), 0)

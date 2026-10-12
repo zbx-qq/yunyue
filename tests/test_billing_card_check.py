@@ -60,7 +60,7 @@ class ParameterTests(unittest.TestCase):
 
     def test_connector_creates_own_page_without_clicking_or_stopping(self):
         parameters = check_parameters(self.payload)
-        stub = ModuleType('automation')
+        stub = ModuleType('shared.adspower')
         stub.adspower_get = Mock(return_value={'ws': {'puppeteer': 'ws://127.0.0.1:1/devtools/browser/example'}})
         page = Mock()
         page.goto.return_value.status = 200
@@ -70,7 +70,7 @@ class ParameterTests(unittest.TestCase):
         driver = Mock()
         driver.chromium.connect_over_cdp.return_value = browser
         guard = Mock()
-        with patch.dict(sys.modules, {'automation': stub}), patch('playwright.sync_api.sync_playwright') as engine, \
+        with patch.dict(sys.modules, {'shared.adspower': stub}), patch('playwright.sync_api.sync_playwright') as engine, \
                 patch('billing_card_check.check_tail_and_verify_default', return_value=dict(matched=True, status='default_verified')):
             engine.return_value.__enter__.return_value = driver
             self.assertTrue(check_in_environment('env-a', parameters, guard)['matched'])
@@ -84,8 +84,8 @@ class ParameterTests(unittest.TestCase):
         browser.close.assert_not_called()
 
     def test_initial_guard_blocks_before_any_api_connection(self):
-        stub = ModuleType('automation'); stub.adspower_get = Mock()
-        with patch.dict(sys.modules, {'automation':stub}):
+        stub = ModuleType('shared.adspower'); stub.adspower_get = Mock()
+        with patch.dict(sys.modules, {'shared.adspower':stub}):
             with self.assertRaises(CardCheckReview):
                 check_in_environment('env-a', check_parameters(self.payload), Mock(side_effect=CardCheckReview('busy')))
         stub.adspower_get.assert_not_called()

@@ -6,7 +6,7 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
-from webhook_server import DEFAULT_CONFIG_DIR, MAX_BODY_BYTES, create_app, read_access_files, setup_logging
+from task_queue.webhook import DEFAULT_CONFIG_DIR, MAX_BODY_BYTES, create_app, read_access_files, setup_logging
 from waitress import serve
 
 

@@ -28,3 +28,6 @@ AES密钥.txt
 服务配置.json
 访问白名单.txt
 1.json
+
+# Local user-facing handoff copies
+/outputs/

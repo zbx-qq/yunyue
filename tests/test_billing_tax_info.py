@@ -11,11 +11,11 @@ from playwright.sync_api import sync_playwright
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
-stub = types.ModuleType("automation")
+stub = types.ModuleType("shared.adspower")
 stub.connect_environment = Mock(side_effect=AssertionError("禁止连接真实环境"))
-spec = importlib.util.spec_from_file_location("offline_binding_steps", PROJECT / "bank_card_binding_test.py")
+spec = importlib.util.spec_from_file_location("offline_binding_steps", PROJECT / "billing" / "binding.py")
 binding = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules, {"automation": stub}):
+with patch.dict(sys.modules, {"shared.adspower": stub}):
     spec.loader.exec_module(binding)
 
 

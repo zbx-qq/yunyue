@@ -2,6 +2,18 @@
 
 Python 项目：通过 AdsPower 与 Playwright 处理 Facebook 业务审批、账单绑卡以及银行卡尾号核对。
 
+## 三个模块
+
+| 对话 | 实现目录 | 职责 |
+| --- | --- | --- |
+| 队列 | `task_queue/` | Webhook、持久化、去重、消费者、恢复和结果回传 |
+| 邀请 | `invitation/` | 请求筛选、审批、2FA 和审批结果核查 |
+| 绑卡 | `billing/` | 账单、绑卡、默认卡和尾号核对服务 |
+
+连接、鉴权、运行上下文与控制通道共用 `shared/`。根目录原脚本保留兼容入口。完整依赖和文件映射见 [架构说明](docs/architecture.md)，协作约定见 [AGENTS.md](AGENTS.md)。
+
+本机新开发仓库为 `C:\Users\Admin\Documents\ChatGPT\云跃`。旧运行目录 `C:\Users\Admin\PycharmProjects\test` 未被修改，本次上传没有部署服务或迁移数据库。
+
 ## 安装
 
 在 Windows PowerShell 中运行：
@@ -40,13 +52,13 @@ python -m venv .venv-webhook
 
 ```powershell
 # 接收审批推送，默认仅监听 127.0.0.1:8000
-.\.venv-webhook\Scripts\python.exe webhook_server.py
+.\.venv-webhook\Scripts\python.exe -m task_queue.webhook
 # 启动审批消费者，会执行真实审批并回传结果
-.\.venv-webhook\Scripts\python.exe automation.py
+.\.venv-webhook\Scripts\python.exe -m task_queue.worker
 # Cloudflare 的本机 80 端口启动脚本，已从 work/ 移至 tools/
 .\.venv-webhook\Scripts\python.exe tools/cloudflare_origin.py
 # 独立尾号核对服务，会执行设置默认卡的流程
-.\.venv-webhook\Scripts\python.exe billing_card_check_server.py
+.\.venv-webhook\Scripts\python.exe -m billing.card_check_server
 ```
 
 绑卡与尾号核对手动入口为 `run_bank_card_test.py`、`run_bank_card_check.py`，也可使用对应 PowerShell 启动脚本。仓库中的环境 ID 为 `example-environment`，账户和卡片字段留空，不能直接连接实际账户。运行前通过参数或仅在本机配置真实账户及环境，不要将真实卡号、CVV、有效期提交到 Git。
@@ -60,6 +72,16 @@ python -m venv .venv-webhook
 ```
 
 测试使用模拟接口、本地 HTML 页面及虚构卡片数据；不连接生产 AdsPower 环境。请勿将测试命令与实际业务入口混用。
+
+拆分验证记录（2026-10-12）：使用本仓库独立虚拟环境运行全部 **534 项测试，全部通过**。含原有 529 项业务测试及新增 5 项模块依赖、兼容入口、路径与公共对象回归。此结果来自离线测试，未连接真实账户或部署服务。
+
+## 对话交接
+
+给另外两个对话分别发送 [邀请交接文件](docs/handoffs/邀请对话交接.md) 和 [绑卡交接文件](docs/handoffs/绑卡对话交接.md)。每个对话读取根目录约定、架构及所属状态文件，核对当前 Git 后接手。
+
+每次完成工作更新 `docs/status/queue.md`、`invitation.md` 或 `billing.md` 中对应文件。上下文压缩或新对话以这些文件和代码恢复进度。
+
+现有三个对话共用开发目录，提交上传须串行进行；如果需要同时提交，使用独立 worktree 和分支。同一 AdsPower 环境不能同时执行审批和绑卡。
 
 ## 上传范围
 

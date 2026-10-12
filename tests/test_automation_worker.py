@@ -4,14 +4,15 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import automation
+from invitation import worker as automation
+from shared import adspower, pages
 from approval_queue import ReviewRequired, RetryableTaskError
 
 
 class AutomationWorkerTests(unittest.TestCase):
     def setUp(self):
         # 本模块模拟浏览器；实际控制通道超时在真实浏览器回归测试中验证。
-        wrapper = patch.object(automation, 'bounded_browser_call',
+        wrapper = patch.object(pages, 'bounded_browser_call',
                                side_effect=lambda target, method, *args, timeout=3, **kwargs:
                                getattr(target, method)(*args, **kwargs))
         wrapper.start()
@@ -50,10 +51,10 @@ class AutomationWorkerTests(unittest.TestCase):
         self.assertEqual(args[5], "https://business.facebook.com/latest/settings/requests?business_id=123")
 
     def test_environment_remark_is_selected_by_exact_environment_id(self):
-        with patch.object(automation, "adspower_get", return_value={"list": [
+        with patch.object(adspower, "adspower_get", return_value={"list": [
             {"user_id": "other-env", "remark": "wrong"},
             {"user_id": "test-env", "remark": "correct"}]}):
-            self.assertEqual(automation.get_environment_remark("test-env"), "correct")
+            self.assertEqual(adspower.get_environment_remark("test-env"), "correct")
 
     def test_outcome_is_saved_before_page_and_environment_close(self):
         events = []
@@ -200,42 +201,42 @@ class AutomationWorkerTests(unittest.TestCase):
     def test_connection_retries_use_fresh_addresses_without_restart_if_recovered(self):
         p=MagicMock()
         browser=MagicMock();browser.contexts=[MagicMock()]
-        p.chromium.connect_over_cdp.side_effect=[automation.PlaywrightTimeout('timeout'),browser]
-        with patch.object(automation,'adspower_get',side_effect=[{'ws':{'puppeteer':'ws://127.0.0.1:1/old'}},{'ws':{'puppeteer':'ws://127.0.0.1:2/new'}}]) as api, \
-             patch.object(automation.time,'sleep'):
-            result=automation.connect_environment(p,'env',set())
+        p.chromium.connect_over_cdp.side_effect=[adspower.PlaywrightTimeout('timeout'),browser]
+        with patch.object(adspower,'adspower_get',side_effect=[{'ws':{'puppeteer':'ws://127.0.0.1:1/old'}},{'ws':{'puppeteer':'ws://127.0.0.1:2/new'}}]) as api, \
+             patch.object(adspower.time,'sleep'):
+            result=adspower.connect_environment(p,'env',set())
         self.assertIs(result[0],browser)
         self.assertEqual([call.args[0] for call in p.chromium.connect_over_cdp.call_args_list],['ws://127.0.0.1:1/old','ws://127.0.0.1:2/new'])
         self.assertEqual(api.call_count,2)
 
     def test_three_cdp_faults_restart_once_and_persist_budget(self):
         p=MagicMock();browser=MagicMock();browser.contexts=[MagicMock()]
-        p.chromium.connect_over_cdp.side_effect=[automation.PlaywrightTimeout('timeout')]*3+[browser]
+        p.chromium.connect_over_cdp.side_effect=[adspower.PlaywrightTimeout('timeout')]*3+[browser]
         state={};save=MagicMock()
-        token=automation.TASK_RUNTIME.set((state,save))
+        token=adspower.TASK_RUNTIME.set((state,save))
         try:
-            with patch.object(automation,'adspower_get',return_value={'ws':{'puppeteer':'ws://127.0.0.1:1/browser'}}) as api, \
-                 patch.object(automation,'wait_control_closed'),patch.object(automation.time,'sleep'):
-                automation.connect_environment(p,'env',set())
+            with patch.object(adspower,'adspower_get',return_value={'ws':{'puppeteer':'ws://127.0.0.1:1/browser'}}) as api, \
+                 patch.object(adspower,'wait_control_closed'),patch.object(adspower.time,'sleep'):
+                adspower.connect_environment(p,'env',set())
                 self.assertEqual(sum(c.args[0].endswith('/stop') for c in api.call_args_list),1)
                 save.assert_called_once()
                 self.assertEqual(state['restarted_environments'],['env'])
-                p.chromium.connect_over_cdp.side_effect=automation.PlaywrightTimeout('timeout')
-                with self.assertRaises(RetryableTaskError):automation.connect_environment(p,'env',set())
+                p.chromium.connect_over_cdp.side_effect=adspower.PlaywrightTimeout('timeout')
+                with self.assertRaises(RetryableTaskError):adspower.connect_environment(p,'env',set())
                 self.assertEqual(sum(c.args[0].endswith('/stop') for c in api.call_args_list),1)
-        finally:automation.TASK_RUNTIME.reset(token)
+        finally:adspower.TASK_RUNTIME.reset(token)
 
     def test_api_outage_does_not_restart_browser(self):
-        with patch.object(automation,'adspower_get',side_effect=automation.requests.Timeout('API timeout')) as api,patch.object(automation.time,'sleep'):
-            with self.assertRaises(RetryableTaskError):automation.connect_environment(MagicMock(),'env',set())
+        with patch.object(adspower,'adspower_get',side_effect=adspower.requests.Timeout('API timeout')) as api,patch.object(adspower.time,'sleep'):
+            with self.assertRaises(RetryableTaskError):adspower.connect_environment(MagicMock(),'env',set())
         self.assertEqual(api.call_count,3)
         self.assertTrue(all(c.args[0].endswith('/start') for c in api.call_args_list))
 
     def test_control_authorization_denial_does_not_restart_browser(self):
         p=MagicMock()
-        p.chromium.connect_over_cdp.side_effect=automation.PlaywrightError('WebSocket error: Unexpected server response: 403')
-        with patch.object(automation,'adspower_get',return_value={'ws':{'puppeteer':'ws://127.0.0.1:1/browser'}}) as api:
-            with self.assertRaises(ReviewRequired):automation.connect_environment(p,'env',set())
+        p.chromium.connect_over_cdp.side_effect=adspower.PlaywrightError('WebSocket error: Unexpected server response: 403')
+        with patch.object(adspower,'adspower_get',return_value={'ws':{'puppeteer':'ws://127.0.0.1:1/browser'}}) as api:
+            with self.assertRaises(ReviewRequired):adspower.connect_environment(p,'env',set())
         api.assert_called_once_with('/api/v1/browser/start',{'user_id':'env','ip_tab':0})
 
     def test_page_load_retries_close_failed_page_and_keep_successful_page(self):
