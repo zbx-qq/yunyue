@@ -2,7 +2,7 @@
 
 ## 项目位置与恢复上下文
 
-开发仓库根目录是 `C:\Users\Admin\Documents\ChatGPT\云跃`，远端是 `https://github.com/zbx-qq/yunyue.git`，私有仓库。`C:\Users\Admin\PycharmProjects\test` 是另一个旧运行目录。拆分阶段未部署；随后用户已授权新服务部署，现由新目录启动服务，旧源码保留、审批库沿用旧路径。实际运行方式见 `docs/deployment.md`。
+开发仓库根目录是 `C:\Users\Admin\Documents\ChatGPT\云跃`，远端是 `https://github.com/zbx-qq/yunyue.git`，私有仓库。`C:\Users\Admin\PycharmProjects\test` 是另一个旧运行目录。2026-10-13 邀请已迁到另一台 Windows 主机，项目 `C:\Yunyue\app`、审批库 `C:\Yunyue\data\messages.sqlite3`；原机器保留绑卡、域名入口和隧道，旧审批库只保留历史。实际运行方式见 `docs/deployment.md` 最新迁移章节。
 
 开始或恢复工作时，先读取本文、`docs/architecture.md`、自己模块的 `AGENTS.md` 和 `docs/status/` 对应文件；核对当前目录、Git 分支、HEAD、未提交修改。以前聊天中提到的旧绝对路径不能当作当前开发路径。发现别人的未提交修改时保留它们。
 

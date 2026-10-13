@@ -10,7 +10,7 @@ $pythonPath = Join-Path $projectRoot '.venv-webhook\Scripts\python.exe'
 $env:PYTHONUTF8 = '1'
 $serviceState = @{}
 if (Test-Path -LiteralPath $statePath) {
-    $oldState = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    $oldState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($property in $oldState.PSObject.Properties) { $serviceState[$property.Name] = $property.Value }
 }
 function Save-ServiceState {
@@ -32,7 +32,7 @@ function Ensure-PythonService($name, $entry, $arguments) {
     if ($started.HasExited) { throw ($name + ' failed to start; inspect local service logs.') }
 }
 function Ensure-Services {
-    $settings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+    $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not (Test-Path -LiteralPath $settings.approval_database)) { throw 'Approval database is missing.' }
     $databaseArguments = '--approval-database "{0}" --binding-database "{1}" --check-database "{2}" --config-dir "{3}"' -f `
         $settings.approval_database, $settings.binding_database, $settings.check_database, $settings.config_directory
