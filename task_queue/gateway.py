@@ -29,10 +29,16 @@ def main(argv=None):
     parser.add_argument('--approval-database', type=Path, required=True)
     parser.add_argument('--binding-database', type=Path, required=True)
     parser.add_argument('--check-database', type=Path, required=True)
+    parser.add_argument('--approval-upstream', help='Loopback SSH relay URL for a remote invitation service')
     args = parser.parse_args(argv)
     read_access_files(args.config_dir)
     setup_logging(PROJECT_ROOT / 'logs/gateway-approval.log')
-    app = Gateway(create_approval_app(args.config_dir, args.approval_database),
+    if args.approval_upstream:
+        from task_queue.remote_approval import RemoteApproval
+        approval = RemoteApproval(args.approval_upstream)
+    else:
+        approval = create_approval_app(args.config_dir, args.approval_database)
+    app = Gateway(approval,
                   create_billing_app(args.config_dir, args.binding_database, args.check_database))
     from waitress import serve
     serve(app, host='127.0.0.1', port=args.port, threads=8,

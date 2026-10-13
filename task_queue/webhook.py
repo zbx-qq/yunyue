@@ -255,9 +255,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--config-dir", type=Path, default=DEFAULT_CONFIG_DIR)
+    parser.add_argument("--db-file", type=Path, default=DEFAULT_DB)
     args = parser.parse_args()
     logger = setup_logging(PROJECT_DIR / "logs" / "webhook.log")
-    app = create_app(args.config_dir)
+    app = create_app(args.config_dir, args.db_file)
     # 启动前校验配置；空白名单是合法的拒绝所有来源配置。
     provider, _, networks, _, whitelist_enabled = read_access_files(args.config_dir)
     logger.info("启动 POST 接口 http://127.0.0.1:%s/api/push provider=%s ip_whitelist_enabled=%s whitelist_entries=%s",

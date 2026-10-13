@@ -2,6 +2,20 @@
 
 部署日期：2026-10-12。域名：`https://wewallautomate.com`。
 
+## 邀请独立 Windows 生产部署（2026-10-13）
+
+邀请服务部署目标为 Windows 主机 `192.168.10.201`，项目 `C:\Yunyue\app`，数据库 `C:\Yunyue\data\messages.sqlite3`。切换结果和验证记录见本页后续更新及 `docs/status/queue.md`。
+
+公网 `/api/push` 地址与调用密钥、AES 加密协议保持现有配置。原机器保留正式 Cloudflare 隧道和公网网关，网关以 `--approval-upstream http://127.0.0.1:18080` 将邀请请求透传到 SSH 转发端口，再到新服务器 `127.0.0.1:8000`；绑卡路由继续本机处理。邀请服务不可用时返回 503，调用方必须使用原 request_id 重试，不回退到旧库。
+
+原机器外部 settings.json 增加 `approval_worker_enabled=false`、`approval_upstream`、`invitation_ssh`（可执行文件、私钥/known_hosts 路径、destination、local_port、remote_port）。`tools/start_services.ps1` 监护 SSH 转发、网关和原绑卡服务。切换时需停止已在运行的旧邀请消费者；禁用配置只阻止以后启动。
+
+新机器使用 `tools/start_invitation.ps1 -Watch`，只启动接收服务和邀请消费者。外部 `%LOCALAPPDATA%\Yunyue\deployment\invitation-settings.json` 指定 database、config_directory、consumer_enabled。接收器新增可选 `--db-file`，不提供时仍沿用旧默认路径。回传认证在新机器重新通过当前用户 DPAPI 加密，不能直接复制旧机器的 report.dpapi。浏览器动作及邀请结果回传协议未修改。
+
+新机器使用用户登录触发的交互式计划任务；AdsPower 须在该用户桌面会话中登录并运行。用户已确认邀请与原机器绑卡各用各的浏览器环境；本地环境锁不能用于跨机器共享环境。完整 SQLite 数据库用一致性备份迁移，保留消息、去重和任务状态；旧库保留作为迁移前备份，不再消费。
+
+该方案仍依赖原机器的域名入口及隧道，原机器关闭会影响两个业务的推送入口。它将邀请的接收、数据库和浏览器执行迁到新机器，没有迁移域名入口。
+
 ## 2026-10-12 最新任务字段适配
 
 绑卡和默认卡任务仍由对方向本服务推送，保留加密信封及 request_id。新关联字段原值原类型保留；绑卡 timezone 空或缺失立即拒绝入队，account_card_id 不要求非空，business_street2 忽略。默认卡支持 last4 和脱敏卡号。最新任务协议见 `docs/绑卡业务推送接口文档.md`。

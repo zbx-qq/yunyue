@@ -42,8 +42,34 @@ function Ensure-Services {
     }
     Ensure-PythonService 'billing' '-m billing.server' $billingArguments
     $workerProgram = Join-Path $projectRoot 'tools\deployed_worker.py'
-    Ensure-PythonService 'approval' 'deployed_worker.py' ('"{0}" --db-file "{1}"' -f $workerProgram, $settings.approval_database)
-    Ensure-PythonService 'gateway' '-m task_queue.gateway' ('-m task_queue.gateway --port 80 ' + $databaseArguments)
+    if ($settings.approval_worker_enabled -ne $false) {
+        Ensure-PythonService 'approval' 'deployed_worker.py' ('"{0}" --db-file "{1}"' -f $workerProgram, $settings.approval_database)
+    }
+    $gatewayArguments = '-m task_queue.gateway --port 80 ' + $databaseArguments
+    if ($settings.approval_upstream) {
+        $relay = $settings.invitation_ssh
+        if (-not $relay) { throw 'Invitation SSH relay configuration is missing.' }
+        $relayEntry = '127.0.0.1:{0}:127.0.0.1:{1}' -f $relay.local_port, $relay.remote_port
+        $existingRelay = $null
+        if ($serviceState.ContainsKey('invitation_ssh')) {
+            $existingRelay = Get-CimInstance Win32_Process -Filter "ProcessId = $($serviceState['invitation_ssh'])" -ErrorAction SilentlyContinue
+        }
+        if (-not ($existingRelay -and $existingRelay.ExecutablePath -eq $relay.executable -and
+                  $existingRelay.CommandLine.Contains($relayEntry) -and $existingRelay.CommandLine.Contains($relay.key_file))) {
+            $relayArguments = '-N -T -i "{0}" -L {1} -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile={2}" {3}' -f `
+                $relay.key_file, $relayEntry, $relay.known_hosts, $relay.destination
+            $relayProcess = Start-Process -FilePath $relay.executable -ArgumentList $relayArguments -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput (Join-Path $stateDirectory 'invitation-ssh-stdout.log') `
+                -RedirectStandardError (Join-Path $stateDirectory 'invitation-ssh-stderr.log')
+            $serviceState['invitation_ssh'] = $relayProcess.Id
+            Save-ServiceState
+            Start-Sleep -Seconds 2
+            $relayProcess.Refresh()
+            if ($relayProcess.HasExited) { throw 'Invitation SSH relay failed to start.' }
+        }
+        $gatewayArguments += ' --approval-upstream "{0}"' -f $settings.approval_upstream
+    }
+    Ensure-PythonService 'gateway' '-m task_queue.gateway' $gatewayArguments
     $existingTunnel = Get-CimInstance Win32_Process | Where-Object {
         $_.ExecutablePath -eq $settings.tunnel_executable -and $_.CommandLine -match '20242'
     } | Select-Object -First 1
@@ -80,6 +106,6 @@ if ($Watch) {
     }
     try {
         Ensure-Services
-        Write-Output 'Gateway, billing consumer, approval consumer and tunnel are running.'
+        Write-Output 'Configured gateway, consumers and tunnel are running.'
     } finally { $manualMutex.ReleaseMutex(); $manualMutex.Dispose() }
 }
