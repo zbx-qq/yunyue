@@ -8,6 +8,11 @@ $statePath = Join-Path $stateDirectory 'runtime.json'
 New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
 $pythonPath = Join-Path $projectRoot '.venv-webhook\Scripts\python.exe'
 $env:PYTHONUTF8 = '1'
+$initialSettings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($initialSettings.services_enabled -eq $false) {
+    Write-Output 'All local production services are paused.'
+    exit 0
+}
 $serviceState = @{}
 if (Test-Path -LiteralPath $statePath) {
     $oldState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -33,6 +38,7 @@ function Ensure-PythonService($name, $entry, $arguments) {
 }
 function Ensure-Services {
     $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($settings.services_enabled -eq $false) { return }
     if (-not (Test-Path -LiteralPath $settings.approval_database)) { throw 'Approval database is missing.' }
     $databaseArguments = '--approval-database "{0}" --binding-database "{1}" --check-database "{2}" --config-dir "{3}"' -f `
         $settings.approval_database, $settings.binding_database, $settings.check_database, $settings.config_directory

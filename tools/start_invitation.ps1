@@ -13,6 +13,9 @@ if (Test-Path -LiteralPath $statePath) {
     $oldState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($property in $oldState.PSObject.Properties) { $serviceState[$property.Name] = $property.Value }
 }
+function Save-InvitationState {
+    $serviceState | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
+}
 function Ensure-InvitationProcess($name, $entry, $arguments) {
     if ($serviceState.ContainsKey($name)) {
         $existing = Get-CimInstance Win32_Process -Filter "ProcessId = $($serviceState[$name])" -ErrorAction SilentlyContinue
@@ -23,18 +26,43 @@ function Ensure-InvitationProcess($name, $entry, $arguments) {
         -RedirectStandardOutput (Join-Path $stateDirectory ($name + '-stdout.log')) `
         -RedirectStandardError (Join-Path $stateDirectory ($name + '-stderr.log'))
     $serviceState[$name] = $started.Id
-    $serviceState | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
+    Save-InvitationState
     Start-Sleep -Seconds 2
     $started.Refresh()
     if ($started.HasExited) { throw 'Invitation process failed to start; inspect local logs.' }
 }
+function Ensure-InvitationTunnel($settings) {
+    if ($settings.tunnel_enabled -ne $true) { return }
+    if (-not (Test-Path -LiteralPath $settings.tunnel_executable) -or
+        -not (Test-Path -LiteralPath $settings.tunnel_token_file)) { throw 'Tunnel deployment files are missing.' }
+    $existing = $null
+    if ($serviceState.ContainsKey('cloudflare')) {
+        $existing = Get-CimInstance Win32_Process -Filter "ProcessId = $($serviceState['cloudflare'])" -ErrorAction SilentlyContinue
+    }
+    if ($existing -and $existing.ExecutablePath -eq $settings.tunnel_executable -and
+        $existing.CommandLine.Contains($settings.tunnel_token_file) -and $existing.CommandLine.Contains('20242')) { return }
+    $arguments = 'tunnel --protocol quic --no-autoupdate --metrics 127.0.0.1:20242 run --token-file "{0}"' -f $settings.tunnel_token_file
+    $started = Start-Process -FilePath $settings.tunnel_executable -ArgumentList $arguments `
+        -WorkingDirectory $stateDirectory -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput (Join-Path $stateDirectory 'cloudflare-stdout.log') `
+        -RedirectStandardError (Join-Path $stateDirectory 'cloudflare-stderr.log')
+    $serviceState['cloudflare'] = $started.Id
+    Save-InvitationState
+    Start-Sleep -Seconds 2
+    $started.Refresh()
+    if ($started.HasExited) { throw 'Invitation tunnel failed to start; inspect local logs.' }
+}
 function Ensure-InvitationServices {
     $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not (Test-Path -LiteralPath $settings.database)) { throw 'Invitation database is missing.' }
-    Ensure-InvitationProcess 'webhook' '-m task_queue.webhook' ('-m task_queue.webhook --port 8000 --config-dir "{0}" --db-file "{1}"' -f $settings.config_directory, $settings.database)
+    $webhookPort = 8000
+    if ($null -ne $settings.webhook_port) { $webhookPort = [int]$settings.webhook_port }
+    if ($webhookPort -lt 1 -or $webhookPort -gt 65535) { throw 'Invalid invitation webhook port.' }
+    Ensure-InvitationProcess 'webhook' '-m task_queue.webhook' ('-m task_queue.webhook --port {0} --config-dir "{1}" --db-file "{2}"' -f $webhookPort, $settings.config_directory, $settings.database)
     if ($settings.consumer_enabled -eq $true) {
         Ensure-InvitationProcess 'approval' 'deployed_worker.py' ('"{0}" --db-file "{1}"' -f (Join-Path $projectRoot 'tools\deployed_worker.py'), $settings.database)
     }
+    Ensure-InvitationTunnel $settings
 }
 $watchMutex = New-Object System.Threading.Mutex($false, 'Local\YunyueInvitationSupervisor')
 if (-not $watchMutex.WaitOne(0)) { exit 0 }
