@@ -1,0 +1,1129 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Billing binding and default card APIs",
+    "version": "1.1.0",
+    "description": "绑卡业务任务接收；成功入队不代表业务成功。最终主动回传成功 code=200，接收 URL 尚未提供，终态与回传载荷在同一事务持久保存。"
+  },
+  "servers": [
+    {
+      "url": "https://wewallautomate.com",
+      "description": "当前部署域名"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/api/bind-card": {
+      "post": {
+        "operationId": "enqueueBinding",
+        "summary": "Encrypted asynchronous Binding task",
+        "x-decrypted-request-schema": {
+          "$ref": "#/components/schemas/DecryptedBindingPush"
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EncryptedRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Persisted; not business success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/bind-card/{receipt_id}": {
+      "get": {
+        "operationId": "getBindingResult",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authenticated query; inspect status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BindingResultResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/card-check": {
+      "post": {
+        "operationId": "enqueueDefault",
+        "summary": "Encrypted asynchronous Default task",
+        "x-decrypted-request-schema": {
+          "$ref": "#/components/schemas/DecryptedDefaultPush"
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EncryptedRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Persisted; not business success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/card-check/{receipt_id}": {
+      "get": {
+        "operationId": "getDefaultResult",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authenticated query; inspect status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultResultResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "Both databases readable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "success",
+                    "code"
+                  ],
+                  "properties": {
+                    "success": {
+                      "const": true
+                    },
+                    "code": {
+                      "const": "healthy"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Fixed error response; no card values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "BindingData": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "timezone",
+          "business_street",
+          "business_city",
+          "business_state",
+          "business_zip",
+          "code",
+          "bm_code",
+          "environment_ids",
+          "card_no",
+          "cvv",
+          "expired_at"
+        ],
+        "properties": {
+          "timezone": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250,
+            "pattern": "^[^\\u0000-\\u001f]+$",
+            "description": "必填且不能为空；空字符串、空白、null 或缺失立即拒绝入队。"
+          },
+          "business_street": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250,
+            "pattern": "^[^\\u0000-\\u001f]+$"
+          },
+          "business_city": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250,
+            "pattern": "^[^\\u0000-\\u001f]+$"
+          },
+          "business_state": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250,
+            "pattern": "^[^\\u0000-\\u001f]+$"
+          },
+          "business_zip": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250,
+            "pattern": "^[^\\u0000-\\u001f]+$"
+          },
+          "code": {
+            "type": "string",
+            "pattern": "^(?=[0-9]{1,32}$)0*[1-9][0-9]*$",
+            "description": "positive integer ID as a string"
+          },
+          "bm_code": {
+            "type": "string",
+            "pattern": "^(?=[0-9]{1,32}$)0*[1-9][0-9]*$",
+            "description": "positive integer ID as a string"
+          },
+          "environment_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[^\\u0000-\\u001f]+$"
+            }
+          },
+          "card_no": {
+            "type": "string",
+            "pattern": "^[0-9 -]+$",
+            "minLength": 12,
+            "maxLength": 250
+          },
+          "cvv": {
+            "type": "string",
+            "pattern": "^[0-9]{3,4}$"
+          },
+          "expired_at": {
+            "type": "string",
+            "pattern": "^(0[1-9]|1[0-2])/[0-9]{2}$"
+          },
+          "currency_name": {
+            "type": "string"
+          },
+          "business_country_code": {
+            "type": "string"
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^(?=[0-9]{1,32}$)0*[1-9][0-9]*$",
+                "description": "positive integer ID as a string"
+              },
+              {
+                "type": "integer",
+                "minimum": 1
+              }
+            ]
+          },
+          "type": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "account_id": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "account_demand_id": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "card_id": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "account_card_id": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "business_street2": {
+            "description": "接收后忽略，不参与地址填写。"
+          }
+        }
+      },
+      "DefaultCardData": {
+        "type": "object",
+        "required": [
+          "code",
+          "bm_code",
+          "environment_ids"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "last4"
+            ]
+          },
+          {
+            "required": [
+              "card_last4"
+            ]
+          },
+          {
+            "required": [
+              "card_no"
+            ]
+          }
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^(?=[0-9]{1,32}$)0*[1-9][0-9]*$",
+            "description": "positive integer ID as a string"
+          },
+          "bm_code": {
+            "type": "string",
+            "pattern": "^(?=[0-9]{1,32}$)0*[1-9][0-9]*$",
+            "description": "positive integer ID as a string"
+          },
+          "environment_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[^\\u0000-\\u001f]+$"
+            }
+          },
+          "card_last4": {
+            "type": "string",
+            "pattern": "^[0-9]{4}$"
+          },
+          "card_no": {
+            "type": "string",
+            "maxLength": 80,
+            "pattern": "^[0-9*Xx -]+$",
+            "description": "完整卡号或脱敏卡号；脱敏卡号同时提供 last4，末四位必须一致。"
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^(?=[0-9]{1,32}$)0*[1-9][0-9]*$",
+                "description": "positive integer ID as a string"
+              },
+              {
+                "type": "integer",
+                "minimum": 1
+              }
+            ]
+          },
+          "type": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "account_id": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "account_demand_id": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "card_id": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "account_card_id": {
+            "description": "关联字段，不参与页面操作；保留原始 JSON 值和类型用于最终回传，未提供则不附加。"
+          },
+          "last4": {
+            "type": "string",
+            "pattern": "^[0-9]{4}$",
+            "description": "推荐字段，四位卡尾号，保留前导零。"
+          },
+          "card_type": {
+            "type": "string",
+            "description": "可接收，不参与尾号核查。"
+          }
+        },
+        "additionalProperties": true
+      },
+      "EncryptedRequest": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "type": "string",
+            "description": "Base64(12-byte random IV + AES-256-GCM ciphertext + 16-byte tag); empty AAD"
+          }
+        }
+      },
+      "DecryptedBindingPush": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "data"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+          },
+          "event": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
+            "default": "message"
+          },
+          "sent_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "data": {
+            "$ref": "#/components/schemas/BindingData"
+          }
+        }
+      },
+      "DecryptedDefaultPush": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "data"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+          },
+          "event": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
+            "default": "message"
+          },
+          "sent_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "data": {
+            "$ref": "#/components/schemas/DefaultCardData"
+          }
+        }
+      },
+      "AcceptedResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "success",
+          "code",
+          "receipt_id",
+          "request_id",
+          "status",
+          "message",
+          "duplicate",
+          "result_url"
+        ],
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "code": {
+            "const": "accepted"
+          },
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "processing",
+              "binding_verified",
+              "needs_review",
+              "failed",
+              "matched",
+              "menu_opened",
+              "default_confirmation_ready",
+              "default_success_ready",
+              "default_done_closed",
+              "default_verified",
+              "not_matched"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "result_url": {
+            "type": "string"
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": [
+          "success",
+          "code",
+          "message"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "success": {
+            "const": false
+          },
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "msg": {
+            "type": "string",
+            "description": "向推送方说明拒绝原因。"
+          }
+        }
+      },
+      "BindingResult": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "enum": [
+              "binding_verified",
+              "needs_review",
+              "failed"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "environments_unavailable",
+              "workflow_unconfirmed",
+              "execution_unconfirmed",
+              "execution_interrupted"
+            ]
+          },
+          "flow": {
+            "enum": [
+              "first",
+              "second"
+            ]
+          },
+          "card_verified": {
+            "type": "boolean"
+          },
+          "default_confirmed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DefaultResult": {
+        "type": "object",
+        "required": [
+          "status",
+          "matched"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "menu_click_attempted": {
+            "type": "boolean"
+          },
+          "menu_clicked": {
+            "type": "boolean"
+          },
+          "menu_opened": {
+            "type": "boolean"
+          },
+          "default_click_attempted": {
+            "type": "boolean"
+          },
+          "default_menu_clicked": {
+            "type": "boolean"
+          },
+          "confirmation_ready": {
+            "type": "boolean"
+          },
+          "default_confirmed": {
+            "type": "boolean"
+          },
+          "confirmation_click_attempted": {
+            "type": "boolean"
+          },
+          "confirmation_clicked": {
+            "type": "boolean"
+          },
+          "default_success_ready": {
+            "type": "boolean"
+          },
+          "done_clicked": {
+            "type": "boolean"
+          },
+          "done_click_attempted": {
+            "type": "boolean"
+          },
+          "success_closed": {
+            "type": "boolean"
+          },
+          "target_is_default": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "processing",
+              "matched",
+              "menu_opened",
+              "default_confirmation_ready",
+              "default_success_ready",
+              "default_done_closed",
+              "default_verified",
+              "not_matched",
+              "needs_review"
+            ]
+          },
+          "matched": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "environment_id": {
+            "type": "string"
+          },
+          "matching_card_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "default_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "other_default_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "BindingResultResponse": {
+        "type": "object",
+        "required": [
+          "success",
+          "code",
+          "receipt_id",
+          "request_id",
+          "status",
+          "result",
+          "stage"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "code": {
+            "const": "binding_result"
+          },
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "processing",
+              "binding_verified",
+              "needs_review",
+              "failed"
+            ]
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BindingResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stage": {
+            "enum": [
+              "claimed",
+              "connecting",
+              "workflow_started",
+              "card_save",
+              "card_done",
+              "verify_card",
+              "set_default"
+            ]
+          }
+        }
+      },
+      "DefaultResultResponse": {
+        "type": "object",
+        "required": [
+          "success",
+          "code",
+          "receipt_id",
+          "request_id",
+          "status",
+          "result"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "code": {
+            "const": "check_result"
+          },
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "processing",
+              "matched",
+              "menu_opened",
+              "default_confirmation_ready",
+              "default_success_ready",
+              "default_done_closed",
+              "default_verified",
+              "not_matched",
+              "needs_review"
+            ]
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DefaultResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "FinalPushResult": {
+        "type": "object",
+        "required": [
+          "code",
+          "msg"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "integer",
+            "description": "最终业务成功为 200；其他值表示未成功。"
+          },
+          "msg": {
+            "type": "string",
+            "description": "成功说明或固定失败原因，不包含卡片数据。"
+          },
+          "type": {
+            "description": "推送时的原值、原类型；未提供不附加。"
+          },
+          "account_id": {
+            "description": "推送时的原值、原类型；未提供不附加。"
+          },
+          "account_demand_id": {
+            "description": "推送时的原值、原类型；未提供不附加。"
+          },
+          "card_id": {
+            "description": "推送时的原值、原类型；未提供不附加。"
+          },
+          "account_card_id": {
+            "description": "推送时的原值、原类型；未提供不附加。"
+          }
+        }
+      }
+    }
+  }
+}

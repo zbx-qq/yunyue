@@ -2,7 +2,7 @@
 from shared.errors import TaskValidationError
 from shared.task_parameters import task_id, task_environment_ids
 from shared.paths import PROJECT_ROOT
-from shared.errors import ReviewRequired, RetryableTaskError
+from shared.errors import ReviewRequired, RetryableTaskError, TaskDeferred
 
 import json
 import re
@@ -224,17 +224,17 @@ def save_execution_state(db_file, queue_id, state):
             raise RuntimeError('运行进度保存失败，停止继续执行')
 
 
-def defer_task(db_file, queue_id, reason):
+def defer_task(db_file, queue_id, reason, consume_retry=True):
     with connection(db_file) as db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT status,phase,retry_count FROM approval_tasks WHERE queue_id=?', (queue_id,)).fetchone()
         if row['status'] != 'processing' or row['phase'] == 'confirming':
             raise RuntimeError('任务已提交最终审批或状态改变，禁止重新入队')
-        if row['retry_count'] >= MAX_DELAYED_RETRIES:
+        if consume_retry and row['retry_count'] >= MAX_DELAYED_RETRIES:
             return False
         db.execute("""UPDATE approval_tasks SET status='pending',phase='not_started',result_status=NULL,
-            report_status='not_ready',retry_count=retry_count+1,retry_next_at=?,remark=?,updated_at=?
-            WHERE queue_id=?""", (time.time() + TASK_RETRY_DELAY, reason, now_text(), queue_id))
+            report_status='not_ready',retry_count=retry_count+?,retry_next_at=?,remark=?,updated_at=?
+            WHERE queue_id=?""", (1 if consume_retry else 0, time.time() + TASK_RETRY_DELAY, reason, now_text(), queue_id))
         return True
 
 
@@ -348,6 +348,9 @@ class QueueWorker:
                     require_review(self.db_file, identifier, f"最终审批提交结果不确定，请人工核查：{exc}")
                 elif isinstance(exc, ReviewRequired):
                     require_review(self.db_file, identifier, str(exc))
+                elif isinstance(exc, TaskDeferred):
+                    defer_task(self.db_file, identifier, str(exc), consume_retry=False)
+                    self.logger.info('任务 %s 等待环境释放，保留连接重试预算', row['task_id'])
                 elif isinstance(exc, RetryableTaskError) and defer_task(self.db_file, identifier, str(exc)):
                     self.logger.warning('任务 %s 连接或加载异常，已延后 %s 秒重试：%s', row['task_id'], TASK_RETRY_DELAY, str(exc))
                 else:

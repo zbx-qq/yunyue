@@ -6,5 +6,8 @@ class ReviewRequired(RuntimeError):
 class RetryableTaskError(RuntimeError):
     """最终审批提交前的暂时连接/加载故障，可以延后重试。"""
 
+class TaskDeferred(RetryableTaskError):
+    """环境资源暂时被占用；等待不消耗浏览器连接故障的重试预算。"""
+
 class TaskValidationError(ValueError):
     pass

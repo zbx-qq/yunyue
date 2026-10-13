@@ -7,6 +7,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from billing.result_protocol import initialize_outbox, save_outcome
 
 
 PROJECT = PROJECT_ROOT
@@ -53,6 +54,7 @@ def initialize(database=DEFAULT_DB):
             db.execute('ALTER TABLE card_checks ADD COLUMN confirmation_attempted INTEGER NOT NULL DEFAULT 0')
         if 'done_attempted' not in {row[1] for row in db.execute('PRAGMA table_info(card_checks)')}:
             db.execute('ALTER TABLE card_checks ADD COLUMN done_attempted INTEGER NOT NULL DEFAULT 0')
+        initialize_outbox(db)
 
 
 def enqueue(database, request_id, parameters):
@@ -61,6 +63,8 @@ def enqueue(database, request_id, parameters):
             ('asset_id', 'payment_account_id', 'business_id', 'last4', 'environment_ids')}
     if 'task_id' in parameters:
         safe['task_id'] = parameters['task_id']
+    if 'return_fields' in parameters:
+        safe['return_fields'] = parameters['return_fields']
     canonical = json.dumps(safe, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     now, receipt = time.time(), str(uuid.uuid4())
     with connection(database) as db:
@@ -110,10 +114,12 @@ def finish(database, receipt, result):
                                       'default_count', 'other_default_count')
             if key in result}
     with connection(database) as db:
+        row = db.execute('SELECT request_id,parameters FROM card_checks WHERE receipt_id=?', (receipt,)).fetchone()
         changed = db.execute("UPDATE card_checks SET status=?,result=?,updated_at=? WHERE receipt_id=? AND status='processing'",
                              (status, json.dumps(safe, ensure_ascii=False), time.time(), receipt)).rowcount
         if changed != 1:
             raise ValueError('核对任务不是当前处理状态')
+        save_outcome(db, receipt, row['request_id'], json.loads(row['parameters']).get('return_fields', {}), safe)
 
 
 def defer(database, receipt, delay=10):
@@ -145,6 +151,8 @@ def mark_default_attempt(database, receipt):
 def recover_reads(database):
     """已记录菜单点击的异常退出任务待核查；其余未完成读取可恢复。"""
     with connection(database) as db:
+        db.execute('BEGIN IMMEDIATE')
+        interrupted = db.execute("SELECT receipt_id,request_id,parameters FROM card_checks WHERE status='processing'").fetchall()
         done_result = json.dumps(dict(status='needs_review', matched=True, menu_click_attempted=True,
                                       default_click_attempted=True, confirmation_click_attempted=True,
                                       done_click_attempted=True, success_closed=False, default_confirmed=False,
@@ -168,6 +176,11 @@ def recover_reads(database):
         db.execute("UPDATE card_checks SET status='needs_review',result=?,updated_at=? WHERE status='processing' AND menu_attempted=1",
                    (result, time.time()))
         db.execute("UPDATE card_checks SET status='pending',available_at=0 WHERE status='processing' AND menu_attempted=0 AND default_attempted=0 AND confirmation_attempted=0 AND done_attempted=0")
+        for row in interrupted:
+            outcome = db.execute('SELECT status,result FROM card_checks WHERE receipt_id=?', (row['receipt_id'],)).fetchone()
+            if outcome['status'] == 'needs_review':
+                save_outcome(db, row['receipt_id'], row['request_id'],
+                             json.loads(row['parameters']).get('return_fields', {}), json.loads(outcome['result']))
 
 
 def mark_confirmation_attempt(database, receipt):

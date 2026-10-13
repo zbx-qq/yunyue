@@ -188,7 +188,7 @@ CARD_DONE_SCAN = r"""({marker}) => {
 }"""
 
 
-def click_card_done(page, submission, timeout=30, ready_timeout=None):
+def click_card_done(page, submission, timeout=30, ready_timeout=None, before_click=None):
     """仅在本次 Save 后点击新出现的弹窗 Done 一次；最终绑卡结果仍待核查。"""
     marker = submission.get("done_marker")
     if submission.get("save_clicked") is not True or submission.get("save_step") not in (
@@ -215,6 +215,8 @@ def click_card_done(page, submission, timeout=30, ready_timeout=None):
             time.sleep(0.1)
         original = button.element_handle()
         try:
+            if before_click is not None:
+                before_click()
             button.click(timeout=timeout * 1000)
             outcome = page.wait_for_function(r"""({original,marker}) => {
                 const visible=e=>{
@@ -243,7 +245,7 @@ def click_card_done(page, submission, timeout=30, ready_timeout=None):
     return {"done_clicked": True, "done_step": "done_interface_exited", "binding_status": "needs_review"}
 
 
-def click_card_save(page, parameters, field_map=None, timeout=30, result_timeout=None):
+def click_card_save(page, parameters, field_map=None, timeout=30, result_timeout=None, before_click=None):
     """复核全部可见字段后提交一次；界面退出仅表示已提交，结果仍待核查。"""
     targets = card_details_targets(parameters, field_map)
     deadline = time.monotonic() + timeout
@@ -285,6 +287,8 @@ def click_card_save(page, parameters, field_map=None, timeout=30, result_timeout
             }
         }""", done_marker)
         try:
+            if before_click is not None:
+                before_click()
             button.click(timeout=timeout * 1000)
             wait_seconds = timeout if result_timeout is None else result_timeout
             result_deadline = time.monotonic() + wait_seconds

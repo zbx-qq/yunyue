@@ -12,6 +12,7 @@ from pathlib import Path
 
 from flask import Flask, g, jsonify, request
 from werkzeug.exceptions import HTTPException
+from shared.environment_lock import call_in_environment
 
 from shared.webhook_access import (ApiError, DEFAULT_CONFIG_DIR, MAX_BODY_BYTES,
                             parse_payload, read_access_files, visitor_ip)
@@ -92,7 +93,7 @@ def run_one(database, checker=check_in_environment, guard=guard_environment):
 
     for environment in parameters['environment_ids']:
         try:
-            current = checker(environment, parameters, guard,
+            current = call_in_environment(checker, environment, parameters, guard, busy_error=EnvironmentBusy,
                               before_menu_click=record_menu_attempt, before_default_click=record_default_attempt,
                               before_confirmation_click=record_confirmation_attempt, before_done_click=record_done_attempt)
             if current.get('status') not in ('matched', 'menu_opened', 'default_confirmation_ready', 'default_success_ready', 'default_done_closed', 'default_verified', 'not_matched') \
@@ -195,7 +196,7 @@ def create_app(config_dir=None, database=None):
 
     @app.errorhandler(ApiError)
     def api_error(exc):
-        response = jsonify(success=False, code=exc.code, message=exc.message)
+        response = jsonify(success=False, code=exc.code, message=exc.message, msg=exc.message)
         if exc.status == 401:
             response.headers['WWW-Authenticate'] = 'Bearer'
         return response, exc.status

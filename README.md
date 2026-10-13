@@ -10,11 +10,11 @@ Python 项目：通过 AdsPower 与 Playwright 处理 Facebook 业务审批、�
 | 邀请 | `invitation/` | 请求筛选、审批、2FA 和审批结果核查 |
 | 绑卡 | `billing/` | 绑卡业务推送接口、账单、绑卡、默认卡和尾号核对服务 |
 
-绑卡推送和设置默认卡的业务接口统一由绑卡对话负责。队列对话维护公共鉴权、解密和调度工具。当前完整绑卡 HTTP 推送服务尚未实现；已有手动绑卡入口及尾号/默认卡服务，职责分配不表示新接口已开发完成。
+绑卡推送和设置默认卡的业务接口统一由绑卡对话负责。队列对话维护公共鉴权、解密和调度工具。当前已实现 `billing.server` 统一接收与顺序消费，手动入口和原尾号/默认卡服务保留；已完成服务部署及公网连通验证，实际业务由后续推送联调确认，见 [部署说明](docs/deployment.md)。
 
 连接、鉴权、运行上下文与控制通道共用 `shared/`。根目录原脚本保留兼容入口。完整依赖和文件映射见 [架构说明](docs/architecture.md)，协作约定见 [AGENTS.md](AGENTS.md)。
 
-本机新开发仓库为 `C:\Users\Admin\Documents\ChatGPT\云跃`。旧运行目录 `C:\Users\Admin\PycharmProjects\test` 未被修改，本次上传没有部署服务或迁移数据库。
+本机新开发仓库为 `C:\Users\Admin\Documents\ChatGPT\云跃`。旧运行目录的源码保留原样。当前后台服务已从新目录启动，审批数据库沿用旧位置，部署前已备份；没有迁移到空库。
 
 ## 安装
 
@@ -69,6 +69,8 @@ python -m venv .venv-webhook
 
 ## 离线测试
 
+新增绑卡/换卡及默认卡统一服务入口：`python -B -m billing.server`。接口、加密信封、请求/响应结构和部署前提见 [绑卡接口文档](docs/billing-api.md)；可导入的结构见 [OpenAPI 3.1](docs/billing-api.openapi.json)，Python 类型见 `billing/contracts.py`。服务已部署并接入跨业务环境锁，审批消费者和绑定服务共用已明确的审批库路径，见 [部署说明](docs/deployment.md)。
+
 ```powershell
 .\.venv-webhook\Scripts\python.exe -B -m unittest discover -s tests
 ```
@@ -76,6 +78,10 @@ python -m venv .venv-webhook
 测试使用模拟接口、本地 HTML 页面及虚构卡片数据；不连接生产 AdsPower 环境。请勿将测试命令与实际业务入口混用。
 
 拆分验证记录（2026-10-12）：使用本仓库独立虚拟环境运行全部 **534 项测试，全部通过**。含原有 529 项业务测试及新增 5 项模块依赖、兼容入口、路径与公共对象回归。此结果来自离线测试，未连接真实账户或部署服务。
+
+后续绑卡推送开发验证（2026-10-12）：完整离线套件 **566 项通过**，包括新增 32 项加密队列、HTTP、结构化执行器、本地页面核查和提交前检查点测试。未部署公网服务、连接真实账户或写生产任务。
+
+当前发布验证：任务字段适配和部署集成后的完整离线套件 **586 项通过**，记录见 `docs/status/queue.md`。最新对外任务结构见 [绑卡业务推送文档](docs/绑卡业务推送接口文档.md)，仓库内密钥均为占位符。
 
 ## 对话交接
 

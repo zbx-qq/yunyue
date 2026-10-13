@@ -13,6 +13,17 @@ from task_queue.store import (DEFAULT_DB, QueueWorker, WorkerLock, connection, f
                               import_legacy_results, prepare_database, recover_interrupted)
 from task_queue.reporting import deliver_result
 from invitation.worker import execute_task, KEEP_BROWSER_OPEN
+from shared.environment_lock import environment_locks, EnvironmentInUse
+from shared.task_parameters import task_environment_ids
+from shared.errors import TaskDeferred
+
+
+def execute_task_with_locks(task, before_confirm, on_outcome):
+    try:
+        with environment_locks(task_environment_ids(task)):
+            return execute_task(task, before_confirm, on_outcome)
+    except EnvironmentInUse:
+        raise TaskDeferred('环境由其他业务使用，审批延后重试') from None
 
 def main():
     if hasattr(sys.stdout, "reconfigure"):
@@ -53,7 +64,7 @@ def main():
             runtime_path.write_text(json.dumps(runtime, indent=2), encoding="utf-8")
             LOGGER.info("队列消费者启动：数据库=%s 旧结果迁移=%s 中断待核查=%s", args.db_file, imported, interrupted)
             LOGGER.info("任务结束保留浏览器窗口：%s", KEEP_BROWSER_OPEN)
-            worker = QueueWorker(args.db_file, execute_task, deliver_result, LOGGER)
+            worker = QueueWorker(args.db_file, execute_task_with_locks, deliver_result, LOGGER)
             while True:
                 worked = worker.step()
                 if args.once:

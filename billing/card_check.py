@@ -9,6 +9,7 @@ from playwright.sync_api import Error as PlaywrightError
 from billing.location import BillingLocationReview
 from billing.push_payload import push_environment_ids
 from billing.card_default import DEFAULT_MENU_SCAN, DEFAULT_CONFIRMATION_SCAN, DEFAULT_SUCCESS_SCAN
+from billing.result_protocol import return_fields
 
 
 class CardCheckReview(RuntimeError):
@@ -54,13 +55,19 @@ def check_parameters(payload):
         if alias in payload and _identifier(payload[alias]) != expected:
             raise CardCheckValidation('账户 ID 字段存在冲突')
     card = payload.get('card_no')
-    tail = payload.get('card_last4')
+    tail = payload.get('last4', payload.get('card_last4'))
+    if 'last4' in payload and 'card_last4' in payload and payload['last4'] != payload['card_last4']:
+        raise CardCheckValidation('last4 与 card_last4 不一致')
     if card is not None:
-        if not isinstance(card, str) or len(card) > 80 or not re.fullmatch(r'[0-9 -]+', card):
-            raise CardCheckValidation('card_no 必须为数字文本，可含空格或短横线')
+        if not isinstance(card, str) or len(card) > 80 or not re.fullmatch(r'[0-9*Xx -]+', card):
+            raise CardCheckValidation('card_no 必须为完整卡号或脱敏卡号文本')
         number = re.sub(r'[ -]', '', card)
         if not 12 <= len(number) <= 19:
             raise CardCheckValidation('card_no 位数无效')
+        if not re.fullmatch(r'[0-9]{4}', number[-4:]):
+            raise CardCheckValidation('card_no 必须保留四位数字尾号')
+        if re.search(r'[*Xx]', number) and tail is None:
+            raise CardCheckValidation('脱敏 card_no 必须同时提供 last4')
         if tail is not None and tail != number[-4:]:
             raise CardCheckValidation('card_no 与 card_last4 不一致')
         tail = number[-4:]
@@ -72,6 +79,9 @@ def check_parameters(payload):
         raise CardCheckValidation('environment_ids 必须是有效且不重复的非空数组') from None
     result = dict(asset_id=account, payment_account_id=account, business_id=business,
                   last4=tail, environment_ids=environments)
+    fields = return_fields(payload)
+    if fields:
+        result['return_fields'] = fields
     if 'id' in payload:
         result['task_id'] = _identifier(payload['id'])
     return result
