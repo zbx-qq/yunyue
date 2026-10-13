@@ -2,7 +2,23 @@
 
 部署日期：2026-10-12。域名：`https://wewallautomate.com`。
 
-## 邀请独立 Windows 生产部署（2026-10-13）
+## 当前生产：邀请域名直连新服务器（2026-10-13）
+
+用户要求邀请完全不依赖本机，并暂停本机全部任务。当前链路为：**对方 → https://wewallautomate.com/api/push → 新服务器正式 Cloudflare 隧道 → 新机 127.0.0.1:80 邀请接收服务 → C:\Yunyue\data\messages.sqlite3 → 邀请消费者/AdsPower**。新服务器地址为 `192.168.10.201`，项目目录 `C:\Yunyue\app`。本机关闭或断网不影响这条推送链路。
+
+正式隧道已迁到新机，沿用原隧道凭据、域名和云端 ingress 配置；调用密钥、AES 协议及邀请业务实现未修改。Cloudflare 官方说明同一隧道的多个连接器会共同接收流量，因此本机原连接器已停止，只保留新服务器连接器：[Cloudflare 连接器与副本说明](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/tunnel-useful-terms/)。
+
+新机外部 invitation-settings.json 增加 `webhook_port=80`、`tunnel_enabled=true`、`tunnel_executable`、`tunnel_token_file`。cloudflared 位于 `C:\Yunyue\tunnel\cloudflared.exe`，令牌文件位于 `%LOCALAPPDATA%\Yunyue\deployment\named-tunnel-token.txt`，权限限制为当前用户、SYSTEM 和管理员，不进入 Git。`tools/start_invitation.ps1 -Watch` 同时监护接收服务、消费者及正式隧道；计划任务 `Yunyue Invitation` 登录后自动启动，当前 Running。服务器需保持用户已登录且 AdsPower 运行。
+
+本机外部 settings.json 的 `services_enabled=false`；`tools/start_services.ps1` 直接提示已暂停，不再启动任何生产服务。网关、绑卡消费者及回传线程、SSH 转发、本机邀请消费者、正式隧道和后台监护均已停止。原数据库与配置保留，变更前 settings/runtime 备份在忽略目录 `work/deployment/backups/local-paused-direct-tunnel-20261013/`。本机 80、8002、18080 端口均已关闭，未发现残留项目服务进程。
+
+绑卡没有迁到新机，`/api/bind-card` 与 `/api/card-check` 当前返回 404，不能继续向这两个地址推送业务任务。后续恢复绑卡需明确新的部署及路由方案；不要仅启用本机旧隧道，避免公网流量又回到本机。
+
+验证：启动器及部署相关 17 项离线测试通过，覆盖真实 Windows PowerShell 5.1 的中文配置路径、端口 80、消费者/隧道启动、默认配置兼容及本机全停配置。新机隧道 ready=200；本机所有服务停止后，公网邀请健康及加密 connectivity_test 仍为 200，重复请求沿用原 receipt_id，未创建浏览器业务任务。该检查消息确认写入新库：当前 94 条消息、88 条任务，历史状态仍为成功 50、失败 34、待核查 4。74 条历史回传仍 pending，继续原重试机制，未宣称送达。此次切换未停止新机邀请消费者。
+
+以下为迁移阶段及原本机部署历史，当前运行状态以上述直连方案为准。
+
+## 迁移阶段：邀请经本机转发（2026-10-13，已替换）
 
 邀请服务已部署到 Windows 主机 `192.168.10.201`，项目 `C:\Yunyue\app`，数据库 `C:\Yunyue\data\messages.sqlite3`。已迁移 92 条历史消息和 88 条任务（成功 50、失败 34、待核查 4），文件哈希与 SQLite 完整性校验通过，未重新入队历史任务。公网连通性检查后新库共 93 条消息，仍为 88 条任务；旧库保持 92 条消息、88 条任务。
 
