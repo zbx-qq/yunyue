@@ -136,6 +136,8 @@ def main(argv=None):
     parser.add_argument('--config-dir', type=Path, default=DEFAULT_CONFIG_DIR)
     parser.add_argument('--binding-database', type=Path, default=bindings.DEFAULT_DB)
     parser.add_argument('--check-database', type=Path, default=checks.DEFAULT_DB)
+    parser.add_argument('--callback-config', type=Path,
+                        help='已确认的主动回传协议配置，未提供时仅保存结果')
     parser.add_argument('--approval-database', type=Path, default=checks.APPROVAL_DB,
                         help='仅用于只读占用检查；不复制或迁移审批任务')
     args = parser.parse_args(argv)
@@ -169,11 +171,19 @@ def main(argv=None):
                                           app.extensions['billing_vault'], stop,
                                           partial(guard_environment, approval_database=args.approval_database)), daemon=True)
                 worker.start()
+                reporter = None
+                if args.callback_config is not None:
+                    from billing.callback_delivery import delivery_loop
+                    reporter = threading.Thread(target=delivery_loop, args=(
+                        (args.binding_database, args.check_database), args.callback_config, stop), daemon=True)
+                    reporter.start()
                 try:
                     server.run()
                 finally:
                     stop.set()
                     worker.join()
+                    if reporter is not None:
+                        reporter.join()
             finally:
                 server.close()
         return 0

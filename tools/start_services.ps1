@@ -36,7 +36,11 @@ function Ensure-Services {
     if (-not (Test-Path -LiteralPath $settings.approval_database)) { throw 'Approval database is missing.' }
     $databaseArguments = '--approval-database "{0}" --binding-database "{1}" --check-database "{2}" --config-dir "{3}"' -f `
         $settings.approval_database, $settings.binding_database, $settings.check_database, $settings.config_directory
-    Ensure-PythonService 'billing' '-m billing.server' ('-m billing.server --port 8002 ' + $databaseArguments)
+    $billingArguments = '-m billing.server --port 8002 ' + $databaseArguments
+    if ($settings.billing_callback_config) {
+        $billingArguments += ' --callback-config "{0}"' -f $settings.billing_callback_config
+    }
+    Ensure-PythonService 'billing' '-m billing.server' $billingArguments
     $workerProgram = Join-Path $projectRoot 'tools\deployed_worker.py'
     Ensure-PythonService 'approval' 'deployed_worker.py' ('"{0}" --db-file "{1}"' -f $workerProgram, $settings.approval_database)
     Ensure-PythonService 'gateway' '-m task_queue.gateway' ('-m task_queue.gateway --port 80 ' + $databaseArguments)

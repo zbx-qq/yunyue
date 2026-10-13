@@ -3,7 +3,7 @@
   "info": {
     "title": "Billing binding and default card APIs",
     "version": "1.1.0",
-    "description": "绑卡业务任务接收；成功入队不代表业务成功。最终主动回传成功 code=200，接收 URL 尚未提供，终态与回传载荷在同一事务持久保存。"
+    "description": "绑卡业务任务接收；成功入队不代表业务成功。三种流程成功、失败和待核查结果均 POST JSON 至 https://business.wewallmedia.com/api/cards/bind_callback，使用现有 X-Access-Key 及可选 Authorization。业务成功 code=200；接收方 HTTP 成功响应 JSON code=200 才标记送达。结果持久保存并单独重试，不重新执行业务。"
   },
   "servers": [
     {

@@ -14,6 +14,14 @@ def initialize_outbox(db):
         receipt_id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
         payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'awaiting_endpoint',
         created_at REAL NOT NULL)''')
+    columns = {row[1] for row in db.execute('PRAGMA table_info(billing_result_outbox)')}
+    for name, definition in (
+            ('attempts', 'INTEGER NOT NULL DEFAULT 0'),
+            ('next_attempt_at', 'REAL NOT NULL DEFAULT 0'),
+            ('locked_until', 'REAL NOT NULL DEFAULT 0'),
+            ('claim_token', 'TEXT'), ('last_error', 'TEXT'), ('delivered_at', 'REAL')):
+        if name not in columns:
+            db.execute(f'ALTER TABLE billing_result_outbox ADD COLUMN {name} {definition}')
 
 
 def result_payload(fields, result):
