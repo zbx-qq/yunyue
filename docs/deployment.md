@@ -2,6 +2,18 @@
 
 部署日期：2026-10-12。域名：`https://wewallautomate.com`。
 
+## 服务器本机监控页面（2026-10-13）
+
+在新服务器浏览器打开 **http://127.0.0.1:8765/**，或双击桌面“云跃邀请监控”快捷方式。地址只在新服务器本机有效，监控页面不经过正式域名。
+
+页面每 5 秒刷新：监护心跳、邀请接口健康、隧道 readiness、消费者进程及 AdsPower API；显示最近 120 次健康检查、任务数量、业务状态和回传状态。健康探测在后台持续运行，关闭页面后仍继续；历史检查暂存内存，监控进程重启后重新积累。后台监护每轮写 invitation-heartbeat.json，30 秒未更新视为异常；消费者显示的是进程运行状态，不代表任务执行成功或浏览器没有卡住。页面提示异常，不发送外部通知，也不因为探测失败自动打断正在执行的业务。
+
+数据库使用 SQLite mode=ro、query_only=ON，只读查看 approval_tasks 和 messages 的状态/时间/标识元数据，支持任务状态、回传状态筛选、精确 ID 搜索及分页。无修改、删除、重跑或任意 SQL 入口；不返回原始 payload、备注、执行上下文、邮箱、浏览器环境或密钥。
+
+外部 invitation-settings.json 的 monitor_enabled=true，`tools/start_invitation.ps1 -Watch` 监护 `task_queue.monitor`，端口仅监听 127.0.0.1:8765。服务拒绝非本机、非本机 Host、跨站 Origin 和隧道转发头；不开放公网或局域网访问。日志位于项目 work/deployment/monitor-stdout.log 与 monitor-stderr.log。
+
+验证：监控、Windows 启动器及相关部署/模块边界共 25 项离线测试通过；桌面和手机视口验证了分页、筛选、详情和推送记录切换，没有 JavaScript 错误或页面横向溢出。部署后的五项服务检查均正常，数据库可读，后台探测时间持续更新，跨站与转发请求被拒绝；上线时任务 90 条、消息 96 条，数字随真实推送变化。邀请接收、消费者及隧道 PID 未变化，本机生产仍保持暂停。
+
 ## 当前生产：邀请域名直连新服务器（2026-10-13）
 
 用户要求邀请完全不依赖本机，并暂停本机全部任务。当前链路为：**对方 → https://wewallautomate.com/api/push → 新服务器正式 Cloudflare 隧道 → 新机 127.0.0.1:80 邀请接收服务 → C:\Yunyue\data\messages.sqlite3 → 邀请消费者/AdsPower**。新服务器地址为 `192.168.10.201`，项目目录 `C:\Yunyue\app`。本机关闭或断网不影响这条推送链路。

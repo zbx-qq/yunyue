@@ -41,7 +41,7 @@ async function loadOverview(){
   finally{clearTimeout(timer);overviewBusy=false;updateError();}
 }
 function badge(value,reportField=false){return node('span',reportField&&value==='pending'?'待回传':(states[value]||value||'—'),'badge '+(value||''));}
-function details(row){$('detail-fields').replaceChildren();for(const [key,value]of Object.entries(row)){$('detail-fields').append(node('dt',labels[key]||key),node('dd',key.endsWith('_at')?formatDate(value):(key==='report_status'&&value==='pending'?'待回传':states[value]||(value??'—'))));}$('detail').showModal();}
+function details(row){$('detail-fields').replaceChildren();for(const [key,value]of Object.entries(row)){let text=value??'—';if(key.endsWith('_at'))text=formatDate(value);else if(key==='status'||key==='report_status')text=key==='report_status'&&value==='pending'?'待回传':states[value]||text;else if(key==='result_status')text=value==='1'?'成功':value==='2'?'失败':'未生成结果';$('detail-fields').append(node('dt',labels[key]||key),node('dd',text));}$('detail').showModal();}
 function renderTable(rows){
   const columns=kind==='tasks'?['queue_id','task_id','request_id','status','report_status','updated_at']:['receipt_id','request_id','received_at'];
   const head=node('tr');for(const key of columns)head.append(node('th',labels[key]));head.append(node('th','详情'));$('table-head').replaceChildren(head);
