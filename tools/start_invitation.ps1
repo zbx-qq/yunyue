@@ -63,16 +63,21 @@ function Ensure-InvitationServices {
         Ensure-InvitationProcess 'approval' 'deployed_worker.py' ('"{0}" --db-file "{1}"' -f (Join-Path $projectRoot 'tools\deployed_worker.py'), $settings.database)
     }
     Ensure-InvitationTunnel $settings
+    if ($settings.monitor_enabled -eq $true) {
+        Ensure-InvitationProcess 'monitor' '-m task_queue.monitor' ('-m task_queue.monitor --port 8765 --config-dir "{0}" --db-file "{1}" --runtime-dir "{2}"' -f $settings.config_directory, $settings.database, $stateDirectory)
+    }
 }
 $watchMutex = New-Object System.Threading.Mutex($false, 'Local\YunyueInvitationSupervisor')
 if (-not $watchMutex.WaitOne(0)) { exit 0 }
 try {
     do {
-        try { Ensure-InvitationServices }
+        $cycleOk = $false
+        try { Ensure-InvitationServices; $cycleOk = $true }
         catch {
             Add-Content -LiteralPath (Join-Path $stateDirectory 'invitation-supervisor.log') -Value ((Get-Date -Format o) + ' Startup failed; inspect local service logs.')
             if (-not $Watch) { throw }
         }
+        [PSCustomObject]@{at=[DateTime]::UtcNow.ToString('o');cycle_ok=$cycleOk;pid=$PID} | ConvertTo-Json | Set-Content (Join-Path $stateDirectory 'invitation-heartbeat.json') -Encoding UTF8
         if ($Watch) { Start-Sleep -Seconds 5 }
     } while ($Watch)
 } finally { $watchMutex.ReleaseMutex(); $watchMutex.Dispose() }

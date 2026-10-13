@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>云跃 · 邀请运行台</title><link rel="stylesheet" href="/assets/monitor.css">
+  <script src="/assets/monitor.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">云</span><div>云跃<span>邀请生产服务</span></div></div>
+    <div class="nav-label">工作空间</div>
+    <a class="nav-item selected" href="#overview">◉ 服务与心跳</a>
+    <a class="nav-item" href="#database">▤ 数据库记录</a>
+    <div class="sidebar-foot"><span class="dot"></span> 服务器本机访问<br><small>只读查看 · 不改变任务</small></div>
+  </aside>
+  <main>
+    <header><div class="breadcrumb">生产环境 <span>/</span> 邀请</div><span class="local-tag">本机 · 只读</span></header>
+    <section id="overview">
+      <div class="page-heading"><div><div class="eyebrow">INVITATION OPERATIONS</div><h1>邀请运行台</h1><p>服务是否在线、任务进行到哪一步，都在这里。</p></div><button id="refresh" class="button">↻ 立即刷新</button></div>
+      <div class="live-bar"><span id="live-dot" class="dot neutral"></span><strong id="live-label">正在连接监控</strong><span class="divider"></span><span>每 5 秒刷新</span><span id="checked-at" class="last-check">尚未取得心跳</span></div>
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+      <div class="service-grid" id="services">
+        <article class="service-card" data-service="supervisor"><div class="card-top">监护心跳<span class="service-dot dot neutral"></span></div><strong class="service-status">检查中</strong><small class="service-detail">等待监护更新</small></article>
+        <article class="service-card" data-service="webhook"><div class="card-top">邀请接收接口<span class="service-dot dot neutral"></span></div><strong class="service-status">检查中</strong><small class="service-detail">本地健康接口</small></article>
+        <article class="service-card" data-service="tunnel"><div class="card-top">正式域名隧道<span class="service-dot dot neutral"></span></div><strong class="service-status">检查中</strong><small class="service-detail">Cloudflare readiness</small></article>
+        <article class="service-card" data-service="worker"><div class="card-top">邀请消费者<span class="service-dot dot neutral"></span></div><strong class="service-status">检查中</strong><small class="service-detail">检查执行进程</small></article>
+        <article class="service-card" data-service="adspower"><div class="card-top">AdsPower API<span class="service-dot dot neutral"></span></div><strong class="service-status">检查中</strong><small class="service-detail">浏览器服务连接</small></article>
+      </div>
+      <div class="heartbeat-strip"><div><strong>最近心跳</strong><small>每格为一次健康检查，最多保留近 10 分钟</small></div><div id="heartbeat-bars" aria-label="最近健康检查记录"></div><span class="legend"><i class="dot"></i> 正常 <i class="dot bad"></i> 异常</span></div>
+      <div class="metric-grid">
+        <article class="metric"><span>任务总数</span><strong id="metric-total">—</strong><small id="metric-messages">推送消息 — 条</small></article>
+        <article class="metric"><span>待执行 / 执行中</span><strong id="metric-active">—</strong><small>等待队列与当前任务</small></article>
+        <article class="metric"><span>已成功</span><strong id="metric-success" class="green">—</strong><small>已确认的业务结果</small></article>
+        <article class="metric"><span>失败 / 待核查</span><strong id="metric-failure">—</strong><small>待核查任务不会自动重跑</small></article>
+        <article class="metric"><span>待回传</span><strong id="metric-reports" class="amber">—</strong><small>业务完成，结果尚未确认送达</small></article>
+      </div>
+    </section>
+    <section id="database" class="database-panel">
+      <div class="panel-heading"><div><h2>数据库记录</h2><p id="database-path">正在读取邀请数据库…</p></div><span class="read-only">◈ 只读连接</span></div>
+      <div class="tabs" role="tablist"><button id="tab-tasks" role="tab" aria-selected="true" class="tab active">邀请任务 <span id="tasks-count">—</span></button><button id="tab-messages" role="tab" aria-selected="false" class="tab">推送记录 <span id="messages-count">—</span></button></div>
+      <form id="filters" class="filters">
+        <input id="search" type="search" maxlength="128" placeholder="精确查找任务 ID 或 request_id" aria-label="搜索记录">
+        <select id="status-filter" aria-label="任务状态"><option value="">全部任务状态</option><option value="pending">待执行</option><option value="processing">执行中</option><option value="success">成功</option><option value="failed">失败</option><option value="needs_review">待核查</option></select>
+        <select id="report-filter" aria-label="回传状态"><option value="">全部回传状态</option><option value="pending">待回传</option><option value="reported">已送达</option><option value="not_ready">未生成结果</option></select>
+        <button class="button primary" type="submit">查找</button>
+      </form>
+      <div class="table-wrap"><table><thead id="table-head"></thead><tbody id="table-body"></tbody></table><div id="empty-state" class="empty-state" hidden>暂无符合条件的记录</div></div>
+      <div class="pagination"><span id="page-info">正在读取记录…</span><div><button id="previous" class="page-button" disabled>上一页</button><span id="page-number">1</span><button id="next" class="page-button" disabled>下一页</button></div></div>
+    </section>
+    <footer>进程在线不代表任务成功，请以任务状态为准。页面不显示密钥、原始推送数据或浏览器会话。</footer>
+  </main>
+  <dialog id="detail"><div class="dialog-header"><h2>记录详情</h2><button id="close-detail" aria-label="关闭详情">×</button></div><dl id="detail-fields"></dl><p class="detail-note">只展示状态及时间等元数据。</p></dialog>
+</body>
+</html>

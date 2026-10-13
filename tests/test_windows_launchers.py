@@ -68,6 +68,12 @@ ConvertTo-Json -InputObject @($global:YunyueFixtureLaunches.ToArray()) -Compress
         self.assertEqual(len(launches), 1)
         self.assertIn('--port 8000 ', launches[0]['Arguments'])
 
+    def test_monitor_enabled_adds_separate_loopback_dashboard(self):
+        launches, _ = self.run_launcher('start_invitation.ps1', dict(consumer_enabled=False, monitor_enabled=True))
+        self.assertEqual(len(launches), 2)
+        self.assertIn('-m task_queue.monitor --port 8765 ', launches[1]['Arguments'])
+        self.assertIn('--runtime-dir ', launches[1]['Arguments'])
+
     def test_local_pause_starts_no_services_or_tunnel(self):
         launches, output = self.run_launcher('start_services.ps1', dict(services_enabled=False))
         self.assertEqual(launches, [])
