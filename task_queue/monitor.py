@@ -263,7 +263,13 @@ def create_app(database, status_provider=None, port=8765):
             total = db.execute('SELECT COUNT(*) FROM ' + table + where, values).fetchone()[0]
             rows = db.execute('SELECT ' + ','.join(selected_fields) + ' FROM ' + table + where + ' ORDER BY ' + order +
                               ' LIMIT ? OFFSET ?', (*values, size, (page - 1) * size)).fetchall()
-        items = [task_display(row) for row in rows] if kind == 'tasks' else [dict(row) for row in rows]
+            received_times = {}
+            if kind == 'tasks' and rows:
+                request_ids = tuple({row['request_id'] for row in rows})
+                received_times = dict(db.execute('SELECT request_id,received_at FROM messages WHERE request_id IN (' +
+                                                ','.join('?' for _ in request_ids) + ')', request_ids))
+        items = [dict(task_display(row), received_at=received_times.get(row['request_id']))
+                 for row in rows] if kind == 'tasks' else [dict(row) for row in rows]
         return jsonify(items=items, total=total, page=page, page_size=size)
 
     @app.get('/api/tasks')

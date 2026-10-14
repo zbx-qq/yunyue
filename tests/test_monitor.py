@@ -100,6 +100,36 @@ class MonitorTests(unittest.TestCase):
         self.assertIn('连接浏览器超时', reason)
         self.assertNotIn('fixture-env', reason)
 
+    def test_task_receipt_time_matches_message_and_preserves_batch_and_legacy_rows(self):
+        received = '2026-10-12T08:30:00+08:00'
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO messages VALUES('received-fixture','fixture-1','{}','127.0.0.1',?)", (received,))
+            db.execute("UPDATE approval_tasks SET request_id='fixture-1' WHERE task_id=2")
+            db.execute("UPDATE approval_tasks SET request_id='legacy:3' WHERE task_id=3")
+        before = self.database.read_bytes()
+        one = self.get('/api/tasks?q=1').get_json()['items'][0]
+        self.assertEqual(one['received_at'], received)
+        self.assertNotEqual(one['received_at'], one['created_at'])
+        batch = self.get('/api/tasks?q=fixture-1').get_json()
+        self.assertEqual(batch['total'], 2)
+        self.assertEqual({row['received_at'] for row in batch['items']}, {received})
+        self.assertIsNone(self.get('/api/tasks?q=3').get_json()['items'][0]['received_at'])
+        page = self.get('/api/tasks').get_json()
+        self.assertEqual(page['total'], 30)
+        self.assertEqual(len(page['items']), 25)
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_report_retry_updates_do_not_change_receipt_time(self):
+        received = '2026-10-12T08:30:00+08:00'
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO messages VALUES('received-fixture','fixture-1','{}','127.0.0.1',?)", (received,))
+        original = self.get('/api/tasks?q=1').get_json()['items'][0]
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE approval_tasks SET report_attempts=50,updated_at='2026-10-14T11:00:00+08:00' WHERE task_id=1")
+        retried = self.get('/api/tasks?q=1').get_json()['items'][0]
+        self.assertEqual(retried['received_at'], original['received_at'])
+        self.assertNotEqual(retried['updated_at'], original['updated_at'])
+
     def test_invalid_filters_and_bounds_are_rejected(self):
         for query in ('page=0', 'page=bad', 'page_size=101', 'status=bad', 'report_status=bad', 'q='+'x'*129):
             self.assertEqual(self.get('/api/tasks?'+query).status_code, 400)

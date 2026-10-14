@@ -6,6 +6,7 @@ const errors = {};
 let kind = 'tasks', page = 1, total = 0, tableVersion = 0, tableController, overviewBusy = false;
 let query = '', status = '', report = '';
 const formatDate = value => value ? new Date(value).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'}) : '—';
+const formatReceived = value => value ? formatDate(value) : '无接收记录';
 function node(tag, text, className) { const el=document.createElement(tag); if(text!==undefined) el.textContent=String(text??'—'); if(className) el.className=className; return el; }
 function updateError(){const messages=Object.values(errors).filter(Boolean); $('error-banner').hidden=!messages.length; $('error-banner').textContent=messages.join('；');}
 async function getJSON(url, signal){const response=await fetch(url,{signal,cache:'no-store'});if(!response.ok)throw new Error('页面数据暂不可用');return response.json();}
@@ -41,13 +42,13 @@ async function loadOverview(){
   finally{clearTimeout(timer);overviewBusy=false;updateError();}
 }
 function badge(value,reportField=false){return node('span',reportField&&value==='pending'?'待回传':(states[value]||value||'—'),'badge '+(value||''));}
-function details(row){$('detail-fields').replaceChildren();for(const [key,value]of Object.entries(row)){let text=value??'—';if(key.endsWith('_at'))text=formatDate(value);else if(key==='status'||key==='report_status')text=key==='report_status'&&value==='pending'?'待回传':states[value]||text;else if(key==='result_status')text=value==='1'?'成功':value==='2'?'失败':'未生成结果';$('detail-fields').append(node('dt',labels[key]||key),node('dd',text));}$('detail').showModal();}
+function details(row){$('detail-fields').replaceChildren();for(const [key,value]of Object.entries(row)){let text=value??'—';if(key==='received_at')text=formatReceived(value);else if(key.endsWith('_at'))text=formatDate(value);else if(key==='status'||key==='report_status')text=key==='report_status'&&value==='pending'?'待回传':states[value]||text;else if(key==='result_status')text=value==='1'?'成功':value==='2'?'失败':'未生成结果';$('detail-fields').append(node('dt',labels[key]||key),node('dd',text));}$('detail').showModal();}
 function renderTable(rows){
-  const columns=kind==='tasks'?['queue_id','task_id','request_id','temp_email','status','execution_reason','report_status','updated_at']:['receipt_id','request_id','received_at'];
+  const columns=kind==='tasks'?['queue_id','task_id','request_id','temp_email','status','execution_reason','report_status','received_at','updated_at']:['receipt_id','request_id','received_at'];
   $('records-table').classList.toggle('task-table',kind==='tasks');
   $('table-columns').replaceChildren(...[...columns,'detail'].map(key=>node('col',undefined,'column-'+key)));
   const head=node('tr');for(const key of columns)head.append(node('th',labels[key]));head.append(node('th','详情'));$('table-head').replaceChildren(head);
-  const body=[];for(const row of rows){const tr=node('tr');for(const key of columns){const td=node('td');if(key==='status'||key==='report_status')td.append(badge(row[key],key==='report_status'));else if(key.endsWith('_at'))td.textContent=formatDate(row[key]);else{td.textContent=String(row[key]??'—');if(key==='request_id'||key==='receipt_id'||key==='temp_email'){td.className=key==='temp_email'?'email-cell':'mono';td.title=td.textContent;}else if(key==='execution_reason'){td.className='reason-cell';td.title=td.textContent;}}tr.append(td);}const cell=node('td'),button=node('button','查看','view-button');button.addEventListener('click',()=>details(row));cell.append(button);tr.append(cell);body.push(tr);} $('table-body').replaceChildren(...body);$('empty-state').hidden=rows.length>0;
+  const body=[];for(const row of rows){const tr=node('tr');for(const key of columns){const td=node('td');if(key==='status'||key==='report_status')td.append(badge(row[key],key==='report_status'));else if(key==='received_at')td.textContent=formatReceived(row[key]);else if(key.endsWith('_at'))td.textContent=formatDate(row[key]);else{td.textContent=String(row[key]??'—');if(key==='request_id'||key==='receipt_id'||key==='temp_email'){td.className=key==='temp_email'?'email-cell':'mono';td.title=td.textContent;}else if(key==='execution_reason'){td.className='reason-cell';td.title=td.textContent;}}tr.append(td);}const cell=node('td'),button=node('button','查看','view-button');button.addEventListener('click',()=>details(row));cell.append(button);tr.append(cell);body.push(tr);} $('table-body').replaceChildren(...body);$('empty-state').hidden=rows.length>0;
 }
 async function loadRows(){
   if(tableController)tableController.abort();tableController=new AbortController();const controller=tableController,version=++tableVersion, timer=setTimeout(()=>controller.abort(),8000);
