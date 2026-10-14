@@ -5,3 +5,5 @@
 .task-table .email-cell{font-family:Consolas,monospace;font-size:10px;white-space:normal;overflow-wrap:anywhere}
 
 .task-table col.column-received_at{width:140px}
+
+.task-table col.column-bm_code{width:145px}

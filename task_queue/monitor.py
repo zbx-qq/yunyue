@@ -28,7 +28,7 @@ ASSETS = Path(__file__).parent / 'monitor_assets'
 
 
 def task_display(row):
-    """Expose the requested email and execution explanation, never the complete payload."""
+    """Expose requested task fields and explanation, never the complete payload."""
     item = {field: row[field] for field in TASK_FIELDS}
     try:
         payload = json.loads(row['payload'])
@@ -38,6 +38,8 @@ def task_display(row):
         payload = {}
     email = payload.get('temp_email')
     item['temp_email'] = email if isinstance(email, str) and len(email) <= 320 else None
+    business = payload.get('bm_code')
+    item['bm_code'] = str(business) if type(business) in (str, int) and str(business).strip() else None
     state = row['status']
     remark = (row['remark'] or '').strip()
     if state == 'success':
