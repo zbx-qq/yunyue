@@ -7,3 +7,6 @@
 .task-table col.column-received_at{width:140px}
 
 .task-table col.column-bm_code{width:145px}
+
+.task-table col.column-busine_name{width:160px}
+.task-table .name-cell{white-space:normal;overflow-wrap:anywhere;line-height:1.65}

@@ -40,6 +40,8 @@ def task_display(row):
     item['temp_email'] = email if isinstance(email, str) and len(email) <= 320 else None
     business = payload.get('bm_code')
     item['bm_code'] = str(business) if type(business) in (str, int) and str(business).strip() else None
+    business_name = payload.get('busine_name')
+    item['busine_name'] = business_name if isinstance(business_name, str) and business_name.strip() else None
     state = row['status']
     remark = (row['remark'] or '').strip()
     if state == 'success':
