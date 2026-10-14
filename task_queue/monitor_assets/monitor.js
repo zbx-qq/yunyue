@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const labels = {queue_id:'队列 ID',task_id:'任务 ID',request_id:'request_id',status:'任务状态',phase:'执行阶段',result_status:'业务结果',report_status:'回传状态',report_attempts:'回传尝试',retry_count:'执行重试',created_at:'入队时间',updated_at:'更新时间',receipt_id:'receipt_id',received_at:'接收时间'};
+const labels = {queue_id:'队列 ID',task_id:'任务 ID',request_id:'request_id',temp_email:'目标邮箱',execution_reason:'执行原因',status:'任务状态',phase:'执行阶段',result_status:'业务结果',report_status:'回传状态',report_attempts:'回传尝试',retry_count:'执行重试',created_at:'入队时间',updated_at:'更新时间',receipt_id:'receipt_id',received_at:'接收时间'};
 const states = {pending:'待执行',processing:'执行中',success:'成功',failed:'失败',needs_review:'待核查',not_ready:'未生成结果',reported:'已送达'};
 const errors = {};
 let kind = 'tasks', page = 1, total = 0, tableVersion = 0, tableController, overviewBusy = false;
@@ -43,9 +43,11 @@ async function loadOverview(){
 function badge(value,reportField=false){return node('span',reportField&&value==='pending'?'待回传':(states[value]||value||'—'),'badge '+(value||''));}
 function details(row){$('detail-fields').replaceChildren();for(const [key,value]of Object.entries(row)){let text=value??'—';if(key.endsWith('_at'))text=formatDate(value);else if(key==='status'||key==='report_status')text=key==='report_status'&&value==='pending'?'待回传':states[value]||text;else if(key==='result_status')text=value==='1'?'成功':value==='2'?'失败':'未生成结果';$('detail-fields').append(node('dt',labels[key]||key),node('dd',text));}$('detail').showModal();}
 function renderTable(rows){
-  const columns=kind==='tasks'?['queue_id','task_id','request_id','status','report_status','updated_at']:['receipt_id','request_id','received_at'];
+  const columns=kind==='tasks'?['queue_id','task_id','request_id','temp_email','status','execution_reason','report_status','updated_at']:['receipt_id','request_id','received_at'];
+  $('records-table').classList.toggle('task-table',kind==='tasks');
+  $('table-columns').replaceChildren(...[...columns,'detail'].map(key=>node('col',undefined,'column-'+key)));
   const head=node('tr');for(const key of columns)head.append(node('th',labels[key]));head.append(node('th','详情'));$('table-head').replaceChildren(head);
-  const body=[];for(const row of rows){const tr=node('tr');for(const key of columns){const td=node('td');if(key==='status'||key==='report_status')td.append(badge(row[key],key==='report_status'));else if(key.endsWith('_at'))td.textContent=formatDate(row[key]);else{td.textContent=String(row[key]??'—');if(key==='request_id'||key==='receipt_id'){td.className='mono';td.title=td.textContent;}}tr.append(td);}const cell=node('td'),button=node('button','查看','view-button');button.addEventListener('click',()=>details(row));cell.append(button);tr.append(cell);body.push(tr);} $('table-body').replaceChildren(...body);$('empty-state').hidden=rows.length>0;
+  const body=[];for(const row of rows){const tr=node('tr');for(const key of columns){const td=node('td');if(key==='status'||key==='report_status')td.append(badge(row[key],key==='report_status'));else if(key.endsWith('_at'))td.textContent=formatDate(row[key]);else{td.textContent=String(row[key]??'—');if(key==='request_id'||key==='receipt_id'||key==='temp_email'){td.className=key==='temp_email'?'email-cell':'mono';td.title=td.textContent;}else if(key==='execution_reason'){td.className='reason-cell';td.title=td.textContent;}}tr.append(td);}const cell=node('td'),button=node('button','查看','view-button');button.addEventListener('click',()=>details(row));cell.append(button);tr.append(cell);body.push(tr);} $('table-body').replaceChildren(...body);$('empty-state').hidden=rows.length>0;
 }
 async function loadRows(){
   if(tableController)tableController.abort();tableController=new AbortController();const controller=tableController,version=++tableVersion, timer=setTimeout(()=>controller.abort(),8000);

@@ -58,6 +58,48 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.get('/api/tasks', query_string={'q': "' OR 1=1 --"}).get_json()['total'], 0)
         self.assertEqual(self.get('/api/messages?q=fixture-receipt').get_json()['total'], 1)
 
+    def test_requested_email_and_failure_reason_are_derived_read_only(self):
+        payload = json.dumps(dict(temp_email='recipient@example.test', environment_ids=['fixture-env'], secret='fixture-private-key'))
+        remark = '所有环境均未完成审批；环境 fixture-env：未找到匹配 Removed-user 类型和 temp_email 的待审核请求'
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE approval_tasks SET status='failed',payload=?,remark=? WHERE task_id=1", (payload, remark))
+        before = self.database.read_bytes()
+        result = self.get('/api/tasks?q=1').get_json()['items'][0]
+        self.assertEqual(result['temp_email'], 'recipient@example.test')
+        self.assertEqual(result['execution_reason'], '未找到与该邮箱匹配的 Removed-user 待审核请求')
+        self.assertNotIn('fixture-env', json.dumps(result))
+        self.assertNotIn('fixture-private-key', json.dumps(result))
+        self.assertNotIn('payload', result)
+        self.assertNotIn('remark', result)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(self.database.read_bytes(), before)
+        success = self.get('/api/tasks?q=2').get_json()['items'][0]
+        self.assertEqual(success['execution_reason'], '成功')
+
+    def test_review_missing_history_and_sensitive_reason(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE approval_tasks SET status='needs_review',remark='审批可能已提交，请人工核查' WHERE task_id=1")
+            db.execute("UPDATE approval_tasks SET status='failed',payload='invalid-json',remark='' WHERE task_id=2")
+            db.execute("UPDATE approval_tasks SET status='failed',remark='连接超时; Authorization=fixture-hidden-token' WHERE task_id=3")
+        self.assertEqual(self.get('/api/tasks?q=1').get_json()['items'][0]['execution_reason'], '审批可能已提交，请人工核查')
+        old = self.get('/api/tasks?q=2').get_json()['items'][0]
+        self.assertIsNone(old['temp_email'])
+        self.assertIn('历史记录未保存具体原因', old['execution_reason'])
+        failure = self.get('/api/tasks?q=3').get_json()['items'][0]['execution_reason']
+        self.assertIn('连接超时', failure)
+        self.assertNotIn('fixture-hidden-token', failure)
+
+    def test_multiple_environment_failure_reasons_are_preserved(self):
+        payload = json.dumps(dict(temp_email='recipient@example.test', environment_ids=['fixture-env-a', 'fixture-env-b']))
+        remark = ('所有环境均未完成审批；环境 fixture-env-a：未找到匹配 Removed-user 类型和 temp_email 的待审核请求；'
+                  '环境 fixture-env-b：连接浏览器超时')
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE approval_tasks SET status='failed',payload=?,remark=? WHERE task_id=1", (payload, remark))
+        reason = self.get('/api/tasks?q=1').get_json()['items'][0]['execution_reason']
+        self.assertIn('未找到与该邮箱匹配', reason)
+        self.assertIn('连接浏览器超时', reason)
+        self.assertNotIn('fixture-env', reason)
+
     def test_invalid_filters_and_bounds_are_rejected(self):
         for query in ('page=0', 'page=bad', 'page_size=101', 'status=bad', 'report_status=bad', 'q='+'x'*129):
             self.assertEqual(self.get('/api/tasks?'+query).status_code, 400)

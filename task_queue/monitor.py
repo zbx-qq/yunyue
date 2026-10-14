@@ -4,6 +4,7 @@ import ctypes
 import ipaddress
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -24,6 +25,46 @@ TASK_FIELDS = ('queue_id', 'task_id', 'request_id', 'status', 'phase', 'result_s
                'report_status', 'report_attempts', 'retry_count', 'created_at', 'updated_at')
 MESSAGE_FIELDS = ('receipt_id', 'request_id', 'received_at')
 ASSETS = Path(__file__).parent / 'monitor_assets'
+
+
+def task_display(row):
+    """Expose the requested email and execution explanation, never the complete payload."""
+    item = {field: row[field] for field in TASK_FIELDS}
+    try:
+        payload = json.loads(row['payload'])
+        if not isinstance(payload, dict):
+            payload = {}
+    except (ValueError, TypeError):
+        payload = {}
+    email = payload.get('temp_email')
+    item['temp_email'] = email if isinstance(email, str) and len(email) <= 320 else None
+    state = row['status']
+    remark = (row['remark'] or '').strip()
+    if state == 'success':
+        reason = '成功'
+    elif state == 'processing':
+        reason = '执行中'
+    elif remark:
+        reason = remark.removeprefix('所有环境均未完成审批；')
+        for text in ('未找到匹配 Removed-user 类型和 temp_email 的待审核请求',
+                     '未找到匹配 Removed-user 类型和目标邮箱的请求'):
+            reason = reason.replace(text, '未找到与该邮箱匹配的 Removed-user 待审核请求')
+        environments = payload.get('environment_ids', [])
+        if not isinstance(environments, list):
+            environments = []
+        environments = environments + [payload.get('environment_id')]
+        for environment in environments:
+            if isinstance(environment, str) and environment:
+                reason = reason.replace(environment, '[环境]')
+        reason = re.sub(r'环境\s*\[环境\]\s*[:：]', '', reason)
+        reason = re.sub(r'(?i)\b(?:bearer|authorization|x-access-key|access[_-]?token|api[_-]?key|password|passwd|secret)\s*[:= ]\s*[^\s;,，；]+',
+                        '[敏感信息已隐藏]', reason)
+        reason = reason[:1500]
+    else:
+        reason = {'pending': '等待执行', 'needs_review': '结果需要人工核查，历史记录未保存具体原因',
+                  'failed': '执行未完成，历史记录未保存具体原因'}.get(state, '暂无执行说明')
+    item['execution_reason'] = reason
+    return item
 
 
 def utc_now():
@@ -204,6 +245,7 @@ def create_app(database, status_provider=None, port=8765):
         clauses, values = [], []
         table = 'approval_tasks' if kind == 'tasks' else 'messages'
         fields = TASK_FIELDS if kind == 'tasks' else MESSAGE_FIELDS
+        selected_fields = (*fields, 'payload', 'remark') if kind == 'tasks' else fields
         if kind == 'tasks':
             for argument, allowed in (('status', STATES), ('report_status', REPORTS)):
                 value = request.args.get(argument, '')
@@ -219,9 +261,10 @@ def create_app(database, status_provider=None, port=8765):
         order = 'queue_id DESC' if kind == 'tasks' else 'received_at DESC,receipt_id DESC'
         with read_database(database) as db:
             total = db.execute('SELECT COUNT(*) FROM ' + table + where, values).fetchone()[0]
-            rows = db.execute('SELECT ' + ','.join(fields) + ' FROM ' + table + where + ' ORDER BY ' + order +
+            rows = db.execute('SELECT ' + ','.join(selected_fields) + ' FROM ' + table + where + ' ORDER BY ' + order +
                               ' LIMIT ? OFFSET ?', (*values, size, (page - 1) * size)).fetchall()
-        return jsonify(items=[dict(row) for row in rows], total=total, page=page, page_size=size)
+        items = [task_display(row) for row in rows] if kind == 'tasks' else [dict(row) for row in rows]
+        return jsonify(items=items, total=total, page=page, page_size=size)
 
     @app.get('/api/tasks')
     def tasks():
