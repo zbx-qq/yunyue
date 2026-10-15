@@ -21,7 +21,7 @@ def normalize_task_id(value):
     return int(text)
 
 def report_result(task_id, status, remark):
-    """按截图提交 multipart/form-data；不手写 Content-Type 的 boundary。"""
+    """提交 multipart/form-data；仅按 HTTP 200 确认送达，不解析响应正文。"""
     if status not in ("1", "2"):
         raise ValueError("回传 status 只能为字符串 1 或 2")
     response = requests.post(
@@ -37,30 +37,8 @@ def report_result(task_id, status, remark):
     )
     LOGGER.info(f'任务 {task_id} 回传 HTTP 状态码: {response.status_code}')
     response.raise_for_status()
-    if not 200 <= response.status_code < 300:
+    if response.status_code != 200:
         raise ValueError(f"回传接口返回非成功状态 {response.status_code}")
-    if response.status_code == 204:
-        return
-    try:
-        payload = response.json()
-    except requests.exceptions.JSONDecodeError as exc:
-        raise ValueError("回传接口未返回有效 JSON，无法确认回传成功") from exc
-    if not isinstance(payload, dict):
-        raise ValueError("回传接口返回结构异常")
-    code = payload.get("code")
-    api_status = str(payload.get("status", "")).lower()
-    if (
-        payload.get("success") is False
-        or (code is not None and str(code) not in ("0", "200"))
-        or api_status in ("error", "failed", "failure", "fail")
-    ):
-        raise ValueError(f"回传被拒绝: {payload.get('message') or payload.get('msg') or payload}")
-    if not (
-        payload.get("success") is True
-        or api_status == "success"
-        or (code is not None and str(code) in ("0", "200"))
-    ):
-        raise ValueError(f"回传响应未包含明确成功标志: {payload}")
 
 def deliver_result(identifier, status, remark):
     task_token = LOG_TASK_ID.set(str(identifier))
