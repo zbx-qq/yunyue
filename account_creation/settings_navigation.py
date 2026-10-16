@@ -1,0 +1,117 @@
+"""经用户菜单进入设置页，只导航，不修改设置。"""
+import re
+import time
+from urllib.parse import urljoin, urlsplit
+
+from playwright.sync_api import Error as PlaywrightError, expect
+
+from account_creation.profile_home import _facebook_page
+
+
+class SettingsNavigationReviewRequired(RuntimeError):
+    """导航结果需要核查，保留浏览器和此前业务检查点。"""
+
+
+def _settings_url(url):
+    return _facebook_page(url) and urlsplit(url).path.rstrip('/') == '/settings'
+
+
+def _guard(page):
+    if not _facebook_page(page.url):
+        raise SettingsNavigationReviewRequired('当前不是预期 Facebook 页面，设置导航已停止')
+    path = urlsplit(page.url).path.rstrip('/')
+    if path in {'/login', '/login.php', '/recover', '/chinabusinesses/userprofile'} or path.startswith(
+            ('/login/', '/checkpoint', '/challenge')):
+        raise SettingsNavigationReviewRequired('当前页面需要登录或验证，未继续设置导航')
+
+
+def _confirm_settings(page, timeout_ms):
+    page.wait_for_url(_settings_url, timeout=timeout_ms)
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        if not _settings_url(page.url):
+            raise SettingsNavigationReviewRequired('设置页地址已变化，请查看保留页面')
+        main = page.get_by_role('main').filter(visible=True)
+        if main.count() == 1:
+            legacy = main.get_by_role('heading', name=re.compile(r'^Settings(?:\s*&\s*privacy)?$', re.I)).filter(visible=True)
+            if legacy.count() == 1 or _sidebar_settings_ready(page, main):
+                return
+        page.wait_for_timeout(50)
+    raise SettingsNavigationReviewRequired('设置页地址已到达，但主区域或设置导航标识未能核对，请查看保留页面')
+
+
+def _sidebar_settings_ready(page, main):
+    """新版标题位于侧栏，主区域通过明确名称、标题与搜索框共同核对。"""
+    sidebar = page.get_by_role('navigation', name='Navigation within settings', exact=True).filter(visible=True)
+    if sidebar.count() != 1 or page.get_by_role('main', name='Settings', exact=True).filter(visible=True).count() != 1:
+        return False
+    title = sidebar.get_by_role('heading', name='Settings & privacy', exact=True, level=1).filter(visible=True)
+    find = main.get_by_role('heading', name='Find the setting you need', exact=True).filter(visible=True)
+    search = main.get_by_role('textbox', name='Settings search input box', exact=True).filter(visible=True)
+    center = sidebar.get_by_role('link', name=re.compile(r'^Accounts Center(?:\s|$)')).filter(visible=True)
+    if title.count() != 1 or find.count() != 1 or search.count() != 1 or center.count() != 1:
+        return False
+    try:
+        target = urlsplit(urljoin(page.url, center.get_attribute('href') or ''))
+        return (target.scheme == 'https' and target.hostname == 'accountscenter.facebook.com'
+                and target.path.rstrip('/') == '' and target.port in (None, 443)
+                and not target.username and not target.password)
+    except ValueError:
+        return False
+
+
+def _confirm_settings_account(page, full_name, *, timeout_ms=30000):
+    """续跑设置页时只读本人菜单，不点击/me/或重新打开主页。"""
+    _confirm_settings(page, timeout_ms)
+    avatar = page.get_by_role('button', name='Your profile', exact=True).filter(visible=True)
+    expect(avatar).to_have_count(1, timeout=timeout_ms)
+    expanded = avatar.get_attribute('aria-expanded')
+    if expanded not in {'true', 'false'}:
+        raise SettingsNavigationReviewRequired('设置页头像菜单状态不明，未恢复后续操作')
+    if expanded == 'false':
+        avatar.click(timeout=timeout_ms)
+    expect(avatar).to_have_attribute('aria-expanded', 'true', timeout=timeout_ms)
+    links = page.locator('a[href="/me/"]:visible, a[href="https://www.facebook.com/me/"]:visible, '
+                         'a[href="https://facebook.com/me/"]:visible')
+    links.first.wait_for(state='visible', timeout=timeout_ms)
+    if links.count() != 1 or ' '.join(links.inner_text().split()).casefold() != ' '.join(full_name.split()).casefold():
+        raise SettingsNavigationReviewRequired('设置页当前账号与配置不一致或本人入口不唯一，未恢复')
+    if not _settings_url(page.url):
+        raise SettingsNavigationReviewRequired('核对账号时设置页地址已变化，未恢复')
+    avatar.click(timeout=timeout_ms)
+    expect(avatar).to_have_attribute('aria-expanded', 'false', timeout=timeout_ms)
+
+
+def open_settings_page(page, *, timeout_ms=30000):
+    """Your profile → Settings & privacy → Settings；确认设置页后返回。"""
+    try:
+        _guard(page)
+        if _settings_url(page.url):
+            _confirm_settings(page, timeout_ms)
+            return 'opened'
+        avatar = page.get_by_role('button', name='Your profile', exact=True).filter(visible=True)
+        expect(avatar).to_have_count(1, timeout=timeout_ms)
+        expanded = avatar.get_attribute('aria-expanded')
+        if expanded not in {'true', 'false'}:
+            raise SettingsNavigationReviewRequired('头像菜单状态不明确，未继续设置导航')
+        _guard(page)
+        if expanded == 'false':
+            avatar.click(timeout=timeout_ms)
+        expect(avatar).to_have_attribute('aria-expanded', 'true', timeout=timeout_ms)
+        privacy = page.get_by_role('button', name='Settings & privacy', exact=True).filter(visible=True)
+        expect(privacy).to_have_count(1, timeout=timeout_ms)
+        _guard(page)
+        privacy.click(timeout=timeout_ms)
+        settings = page.get_by_role('menuitem', name='Settings', exact=True).filter(visible=True)
+        expect(settings).to_have_count(1, timeout=timeout_ms)
+        href = settings.get_attribute('href')
+        if (not href or not _settings_url(urljoin(page.url, href))
+                or settings.get_attribute('target') not in (None, '', '_self')):
+            raise SettingsNavigationReviewRequired('设置入口地址或打开方式不符，未点击')
+        _guard(page)
+        settings.click(timeout=timeout_ms)
+        _confirm_settings(page, timeout_ms)
+        return 'opened'
+    except (PlaywrightError, AssertionError, ValueError):
+        raise SettingsNavigationReviewRequired(
+            '头像菜单或设置页未能确认，请查看保留页面；不会重复注册或图片保存') from None

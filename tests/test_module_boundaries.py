@@ -10,9 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 class ModuleBoundaryTests(unittest.TestCase):
     def test_dependencies_do_not_reintroduce_business_coupling(self):
         forbidden = {
-            'shared': {'task_queue', 'invitation', 'billing', 'automation', 'webhook_server'},
+            'shared': {'task_queue', 'invitation', 'billing', 'account_creation', 'automation', 'webhook_server'},
             'invitation': {'task_queue', 'billing', 'automation', 'approval_queue'},
             'billing': {'task_queue', 'invitation', 'automation', 'webhook_server'},
+            'account_creation': {'task_queue', 'invitation', 'billing', 'automation', 'webhook_server'},
         }
         for package, excluded in forbidden.items():
             for path in (ROOT / package).glob('*.py'):

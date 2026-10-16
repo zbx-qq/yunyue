@@ -14,6 +14,8 @@ Python 项目：通过 AdsPower 与 Playwright 处理 Facebook 业务审批、�
 
 连接、鉴权、运行上下文与控制通道共用 `shared/`。根目录原脚本保留兼容入口。完整依赖和文件映射见 [架构说明](docs/architecture.md)，协作约定见 [AGENTS.md](AGENTS.md)。
 
+新增独立 [账号创建模块](account_creation/README.md)，目前实现 AdsPower 环境创建 API、独立代理网络检测、Playwright 邮箱登录、动态邀请入口打开、注册资料填写/单次提交和离线测试；提交结果待人工核查，后续接资料完善及 2FA 创建。真实流程由用户手动运行，网络检测不触发创建，未接入现有邀请消费者或生产部署。
+
 本机新开发仓库为 `C:\Users\Admin\Documents\ChatGPT\云跃`。旧运行目录的源码保留原样。当前后台服务已从新目录启动，审批数据库沿用旧位置，部署前已备份；没有迁移到空库。
 
 ## 安装

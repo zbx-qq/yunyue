@@ -33,6 +33,8 @@ shared 不依赖业务包；invitation 和 billing 不相互导入
 
 ## 文件归属
 
+2026-10-14 新增独立 `account_creation/` 包，负责邮箱邀请注册前的 AdsPower 新建环境及后续账号创建流程。当前实现 `profiles.py` 的 V1 创建 API、独立代理网络检测、`webmail.py` 的手动邮箱登录、`mail_invitation.py` 的动态选信和入口打开，以及2026-10-15新增的 `registration.py` 注册资料填写/单次Submit及固定生日/提交检查点、`profile_home.py` 提交后经头像菜单核对姓名并进入本人主页。检测不触发创建；实际执行共用公共环境锁，已有环境模式不创建，只有显式 --create-and-login 创建新环境，--submit-profile 才提交注册并继续主页导航。主页未确认时保留提交状态待人工核查，所有非 prepared 状态均禁止重复提交；尚无消费者。不导入现有业务包，不改变邀请/绑卡任务及生产启动配置。进度和参数约定见 `docs/status/account_creation.md` 与 `account_creation/README.md`。
+
 | 原文件 | 当前实现 |
 | --- | --- |
 | `approval_queue.py` | `task_queue/store.py` |
@@ -48,7 +50,17 @@ shared 不依赖业务包；invitation 和 billing 不相互导入
 
 ## 数据与配置路径
 
+账号创建的头像分配独立位于 Git 忽略的 `work/account_creation/avatars.sqlite3`，由 `account_creation/avatar_files.py` 使用 SQLite 事务按数字文件名顺序分配，持久化环境/目录摘要、图片摘要、重传次数、视觉特征及保存状态，失败保留分配；version 1 原库事务升级至 version 2。`avatar_upload.py` 串联上传与保存，`avatar_save.py` 负责单次 Save、Cancel 和刷新后的核查，`avatar_verification.py` 仅在内存处理元素截图并提取非 AI 图像特征。常规缩略图无法确认时，`avatar_photo.py` 才经本人菜单的 See profile picture 动态入口核对大图内容，匹配后返回原主页；失败保留页面和 saving 检查点，不重复保存。最多首次加两次同图重传；Save 含糊时只核查，不自动重复保存。已接在 --submit-profile 末尾，另有只针对已有环境的独立手动入口，不重复注册。不接入消费者，也不修改公共模块接口。
+
 `shared.paths.PROJECT_ROOT` 固定为仓库根目录。迁移源码到包后，数据不会落到包的子目录：
+
+账号创建封面由 `cover_files.py` 复用本模块文件分配工具但独立保存在 `work/account_creation/covers.sqlite3`，与头像互不消耗。`cover_upload.py` 在头像 saved 后处理 Add cover photo、Upload photo、单次 Save changes 及刷新核查；另有只处理已有环境背景图的独立手动入口。完整流程预检查/分配两类图片，保存状态含糊只核查，不重新注册或保存；不使用隐藏/禁用的 Cancel。未修改 shared 接口或生产消费者。
+
+完整账号创建流程在封面 saved 后由 `settings_navigation.py` 经 Your profile → Settings & privacy → Settings 进入设置页，核对 Facebook /settings 地址和 main 内设置标题，返回可选 settings_status。`security_navigation.py` 随后经 Accounts Center → Password and security → Two-factor authentication，支持账号中心当前页/新标签页，校验独立域名及密码与安全路径，返回 two_factor_status=clicked。继续在用户提供的 Two factor 模态弹窗内按配置姓名及可见 Facebook 标识选唯一账号行，返回 two_factor_account_status=clicked。再在唯一密码确认模态窗口按 Password 标签填写原注册密码并单次 Continue，返回 password_confirmation_status=clicked。随后核对 Authentication app 原生单选项 twoFactorMethod/TOTP，已选中不重复点击，未选中才选择，确认状态后单次 Continue，返回 authentication_method_status=clicked。所有点击各自保护，含糊不自动重试；独立图片入口保持原行为，没有公共接口或生产消费者变更。
+
+`totp_setup.py` 在方法 Continue 后只读核对 Instructions for setup 弹窗及当前姓名/Facebook 标识，按 Copy key 相邻文本行读取并校验唯一 Base32 密钥，返回 totp_key_status=read 与默认展示隐藏的 TotpSetupKey 内存对象。完整流程随后按用户明确要求，由 `profile_remark.py` 在同一环境锁内按精确环境 ID 查询原备注、补分隔符并追加密钥及结尾 |，只更新 user_id/remark；写前比较、写后完整回读，确认后 remark_status=verified。用户明确授权持久化到该 AdsPower 备注，CLI 不打印内容，不新增本机凭据文件/日志。写入含糊只回读不重发，失败保留页面和此前检查点，不重复业务操作。
+
+用户最新授权备注核对后由 `totp_code.py` 再核对账号及同一密钥，单次点击 Enter code，在正确账号验证码模态窗口按标签核对输入框，用本模块标准库RFC6238 SHA-1/30秒生成六位码；临近过期等待下一轮。填入一次并回读核对、确认仍在验证码页面及同一有效期后返回 totp_code_status=filled，底层填写函数至此返回。完整流程随后调用独立 click_totp_code_next：要求本页填写成功周期标记，重新核对账号、输入值/有效性与同窗口唯一启用Next，等待后核对仍在原周期且至少3秒余量；单次点击后返回末尾可选totp_next_status=clicked，底层Next函数至此返回。点击前独立标记防超时重发，点击等待不跨有效期余量；过期不重填。完整流程在Next成功后由totp_done.py核对同页成功标记、唯一可见模态弹窗中Two-factor authentication is on标题、当前姓名/Facebook及验证器说明，确认无前序输入/按钮，再单次点击唯一启用Done并返回末尾可选totp_done_status=clicked。Done点击前独立防重标记，含糊不重发，底层Done函数至此返回并设置同页成功标记。完整流程随后由return_home.py单次点击Back to Facebook Settings，核对Facebook设置地址/main/标题，再核对并单次点击目标为根路径的Home链接；以根路径、唯一main及Your profile/Home控件确认首页后返回实际页面及末尾可选facebook_home_status=opened并停止。账号中心窗口若自行关闭，只接回进入前保留的原设置页，不主动关闭或扫描其他标签页。点击前各自标记防重发；不继续操作或宣称2FA最终启用结果。页面单次标记保护超时/结果含糊时不重复操作；验证码只在内存中，不返回/输出/持久化。没有新增共享TOTP接口、其他业务依赖或生产变更，真实页面/备注更新与系统时间仍待用户手动联调。
 
 - 审批数据库：`work/webhook/messages.sqlite3`。
 - 尾号核对数据库：`work/billing_card_check/tasks.sqlite3`。
@@ -62,9 +74,13 @@ shared 不依赖业务包；invitation 和 billing 不相互导入
 
 ## 并发与运行边界
 
+账号创建完整入口现支持同环境断点续跑：registration检查点永远保护Submit不重发，workflow/workflow_state在已有公共环境锁内持久化有序步骤。注册已尝试时先核对本人主页，不再重开邀请；已完成图片跳过，保存中交由原SQLite核查。2FA按当前已知弹窗恢复，关键点击前记录尝试；含糊请求只按后续页面或备注回读核查，无法确认停止。进度仅保存身份/密钥/预期备注摘要，不保存明文凭据或验证码。此为独立业务调度，不改变shared接口或生产入口，完整使用说明见account_creation/README.md。
+
 审批仍为单消费者；尾号核对保留原有专用队列。绑卡统一服务持有绑卡及尾号两个消费者锁，在一个线程中轮流执行两类任务；不能与旧尾号消费者共用数据库同时运行。自动消费者现通过 `shared.environment_lock` 对环境进行跨进程互斥；等待环境不消耗审批连接重试预算。手动脚本没有接入该公共锁时仍不能与自动业务并行操作同一环境。
 
 拆分开发目录是 `C:\Users\Admin\Documents\ChatGPT\云跃`；旧运行目录 `C:\Users\Admin\PycharmProjects\test` 保持原样。当前运行日志和数据库没有复制过来。后续用户已授权部署，旧接收/审批消费者已切换为新进程，配置与数据库备份在 Git 外，审批数据继续使用旧路径。实际部署以 `docs/deployment.md` 为准。
+
+公共 `shared.browser_control.bounded_browser_call` 在固定Playwright版本的同步事件循环中设置截止时间，并通过同步API的mapping.from_maybe_impl转换内部返回对象。new_page等返回可继续调用同步控制的Page/Handle；evaluate普通JSON与close的None保持兼容，超时取消和错误脱敏不变。tests/test_browser_control.py用实际离线Chromium覆盖对象转换、超时取消及账号创建已有环境衔接，修改此公共能力须同时运行完整离线套件。
 
 ## 验证与上下文恢复
 
