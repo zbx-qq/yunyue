@@ -256,14 +256,20 @@ class ApprovalQueueTests(unittest.TestCase):
         logs='\n'.join(captured.output)
         self.assertIn('任务 230 审批失败：status=2；失败原因='+reason,logs)
 
-    def test_review_reason_is_logged_without_reporting_failure(self):
+    def test_preconfirmation_review_reports_failure_and_retains_diagnostic_reason(self):
         self.push()
         reason="2FA 提交后没有得到明确结果，不继续尝试其他候选"
         def execute(*_):
             raise ReviewRequired(reason)
+        reports=[]
         with self.assertLogs(self.logger,level="INFO") as captured:
-            QueueWorker(self.db,execute,lambda *_: self.fail("must not report uncertain result"),self.logger).step()
-        self.assertIn('任务 230 待核查：原因='+reason,'\n'.join(captured.output))
+            QueueWorker(self.db,execute,lambda *args: reports.append(args),self.logger).step()
+        self.assertEqual(reports, [(230, '2', '需人工检查')])
+        self.assertIn(reason,'\n'.join(captured.output))
+        with connection(self.db) as db:
+            row=db.execute('SELECT * FROM approval_tasks').fetchone()
+        self.assertEqual((row['status'],row['remark'],row['report_status']),('failed',reason,'reported'))
+        self.assertTrue(json.loads(row['execution_state'])['manual_check_required'])
 
     def test_exception_after_confirm_requires_review_without_callback(self):
         self.push()
@@ -280,7 +286,7 @@ class ApprovalQueueTests(unittest.TestCase):
         QueueWorker(self.db, lambda *_: self.fail("must not execute twice"), lambda *args: reports.append(args), self.logger).step()
         self.assertEqual(reports, [(230, "1", "")])
 
-    def test_unknown_authentication_before_confirm_requires_review_without_callback(self):
+    def test_unknown_authentication_before_confirm_reports_manual_check_failure(self):
         self.push()
         reports = []
         def execute(*_):
@@ -288,9 +294,48 @@ class ApprovalQueueTests(unittest.TestCase):
         QueueWorker(self.db, execute, lambda *args: reports.append(args), self.logger).step()
         with connection(self.db) as db:
             row = db.execute("SELECT * FROM approval_tasks").fetchone()
-        self.assertEqual(row["status"], "needs_review")
-        self.assertEqual(row["report_status"], "not_ready")
-        self.assertEqual(reports, [])
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["report_status"], "reported")
+        self.assertEqual(reports, [(230, '2', '需人工检查')])
+
+    def test_manual_check_failure_callback_retry_preserves_original_reason_and_does_not_execute(self):
+        self.push()
+        reason='无法进入 Needs review，请检查登录或验证页面；诊断信息：fixture-path'
+        def execute(task, confirm, outcome):
+            task.save_execution_state({'otp_attempts': 1})
+            raise ReviewRequired(reason)
+        def report(*args):
+            self.assertEqual(args, (230, '2', '需人工检查'))
+            raise TimeoutError('fixture-callback-timeout')
+        QueueWorker(self.db,execute,report,self.logger).step()
+        with connection(self.db) as db:
+            row=db.execute('SELECT * FROM approval_tasks').fetchone()
+            self.assertEqual((row['status'],row['remark'],row['report_status']),('failed',reason,'pending'))
+            self.assertEqual(json.loads(row['execution_state']),{'otp_attempts':1,'manual_check_required':True})
+            db.execute('UPDATE approval_tasks SET report_next_at=0')
+        self.assertEqual(recover_interrupted(self.db),0)
+        reports=[]
+        QueueWorker(self.db,lambda *_:self.fail('must not execute twice'),lambda *args:reports.append(args),self.logger).step()
+        self.assertEqual(reports,[(230,'2','需人工检查')])
+
+    def test_historical_manual_failure_conversion_refuses_submitted_or_terminal_tasks(self):
+        from task_queue.store import fail_for_manual_check
+        self.push()
+        row=claim_next(self.db)
+        require_reason='fixture-unavailable'
+        with connection(self.db) as db:
+            db.execute("UPDATE approval_tasks SET status='needs_review',remark=?",(require_reason,))
+        fail_for_manual_check(self.db,row['queue_id'],require_reason,expected='needs_review')
+        with self.assertRaises(RuntimeError):
+            fail_for_manual_check(self.db,row['queue_id'],require_reason,expected='needs_review')
+        self.push(request_id='fixture-confirming',data=self.task(231))
+        submitted=claim_next(self.db)
+        confirmation_started(self.db,submitted['queue_id'])
+        with connection(self.db) as db:
+            db.execute("UPDATE approval_tasks SET status='needs_review' WHERE queue_id=?",(submitted['queue_id'],))
+        with self.assertRaises(RuntimeError):
+            fail_for_manual_check(self.db,submitted['queue_id'],require_reason,expected='needs_review')
+        self.assertEqual(get_task(self.db,submitted['queue_id'])['report_status'],'not_ready')
 
     def test_report_retry_after_restart_never_reexecutes_approval(self):
         self.push()

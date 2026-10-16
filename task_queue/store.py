@@ -256,6 +256,21 @@ def require_review(db_file, queue_id, reason):
                    (reason, now_text(), queue_id))
 
 
+def fail_for_manual_check(db_file, queue_id, reason, expected="processing"):
+    """Report an unperformed approval as failed, retaining its local diagnostic reason."""
+    with connection(db_file) as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT status,phase,execution_state FROM approval_tasks WHERE queue_id=?',
+                         (queue_id,)).fetchone()
+        if not row or row['status'] != expected or row['phase'] not in ('not_started', 'started'):
+            raise RuntimeError('任务已提交审批或状态改变，不能按未操作失败回传')
+        state = json.loads(row['execution_state'])
+        state['manual_check_required'] = True
+        db.execute("""UPDATE approval_tasks SET status='failed',result_status='2',remark=?,
+            execution_state=?,report_status='pending',report_next_at=0,updated_at=? WHERE queue_id=?""",
+                   (reason, json.dumps(state, ensure_ascii=False, allow_nan=False), now_text(), queue_id))
+
+
 def next_report(db_file):
     with connection(db_file) as db:
         row = db.execute("""SELECT * FROM approval_tasks WHERE report_status='pending'
@@ -313,7 +328,8 @@ class QueueWorker:
 
     def deliver(self, row):
         try:
-            self.report(row["task_id"], row["result_status"], row["remark"])
+            manual_check = row['status'] == 'failed' and json.loads(row.get('execution_state', '{}')).get('manual_check_required') is True
+            self.report(row["task_id"], row["result_status"], '需人工检查' if manual_check else row["remark"])
         except Exception as exc:
             report_failed(self.db_file, row["queue_id"])
             self.logger.exception("任务 %s 结果回传失败：原因=%s；审批结果 status=%s，将单独重试回传",
@@ -347,7 +363,7 @@ class QueueWorker:
                 if current["phase"] == "confirming":
                     require_review(self.db_file, identifier, f"最终审批提交结果不确定，请人工核查：{exc}")
                 elif isinstance(exc, ReviewRequired):
-                    require_review(self.db_file, identifier, str(exc))
+                    fail_for_manual_check(self.db_file, identifier, str(exc))
                 elif isinstance(exc, TaskDeferred):
                     defer_task(self.db_file, identifier, str(exc), consume_retry=False)
                     self.logger.info('任务 %s 等待环境释放，保留连接重试预算', row['task_id'])
