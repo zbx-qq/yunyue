@@ -16,6 +16,43 @@ if (Test-Path -LiteralPath $statePath) {
 function Save-InvitationState {
     $serviceState | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
 }
+function Write-InvitationSupervisorLog($message) {
+    $line = (Get-Date -Format o) + ' ' + $message
+    try {
+        Add-Content -LiteralPath (Join-Path $stateDirectory 'invitation-supervisor.log') -Value $line -ErrorAction Stop
+    } catch {
+        # A locked log must not turn a recoverable heartbeat error into process exit.
+        try { [Console]::Error.WriteLine($line) } catch { }
+    }
+}
+function Save-InvitationHeartbeat($cycleOk) {
+    $destination = Join-Path $stateDirectory 'invitation-heartbeat.json'
+    $temporary = Join-Path $stateDirectory ('invitation-heartbeat.' + $PID + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        $content = [PSCustomObject]@{at=[DateTime]::UtcNow.ToString('o');cycle_ok=[bool]$cycleOk;pid=$PID} | ConvertTo-Json
+        # Publish a complete file; failed replacement leaves the last good heartbeat intact.
+        [System.IO.File]::WriteAllText($temporary, $content, (New-Object System.Text.UTF8Encoding($false)))
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                if ([System.IO.File]::Exists($destination)) {
+                    [System.IO.File]::Replace($temporary, $destination, [NullString]::Value)
+                } else {
+                    [System.IO.File]::Move($temporary, $destination)
+                }
+                return $true
+            } catch {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Milliseconds 150
+            }
+        }
+    } catch {
+        # Log only a fixed stage and exception type; never print deployment contents.
+        Write-InvitationSupervisorLog ('Heartbeat update failed (' + $_.Exception.GetBaseException().GetType().Name + '); supervisor continues.')
+        return $false
+    } finally {
+        try { if ([System.IO.File]::Exists($temporary)) { [System.IO.File]::Delete($temporary) } } catch { }
+    }
+}
 function Ensure-InvitationProcess($name, $entry, $arguments) {
     if ($serviceState.ContainsKey($name)) {
         $existing = Get-CimInstance Win32_Process -Filter "ProcessId = $($serviceState[$name])" -ErrorAction SilentlyContinue
@@ -74,10 +111,10 @@ try {
         $cycleOk = $false
         try { Ensure-InvitationServices; $cycleOk = $true }
         catch {
-            Add-Content -LiteralPath (Join-Path $stateDirectory 'invitation-supervisor.log') -Value ((Get-Date -Format o) + ' Startup failed; inspect local service logs.')
+            Write-InvitationSupervisorLog 'Startup failed; inspect local service logs.'
             if (-not $Watch) { throw }
         }
-        [PSCustomObject]@{at=[DateTime]::UtcNow.ToString('o');cycle_ok=$cycleOk;pid=$PID} | ConvertTo-Json | Set-Content (Join-Path $stateDirectory 'invitation-heartbeat.json') -Encoding UTF8
+        [void](Save-InvitationHeartbeat $cycleOk)
         if ($Watch) { Start-Sleep -Seconds 5 }
     } while ($Watch)
 } finally { $watchMutex.ReleaseMutex(); $watchMutex.Dispose() }
