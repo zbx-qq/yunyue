@@ -5,7 +5,7 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, expect
 
-from account_creation.settings_navigation import SettingsNavigationReviewRequired, _settings_url
+from account_creation.settings_navigation import SettingsNavigationReviewRequired, _settings_url, _accounts_center_links
 from account_creation.two_factor_dom import active_elements
 from shared.browser_control import bounded_browser_call
 
@@ -41,8 +41,8 @@ def _security_link(page):
 
 
 def _open_accounts_center(page, timeout_ms):
-    # 入口的可访问名称还包含下方说明文字，因此用名称前缀匹配，再核对目标域名和路径。
-    link = page.get_by_role('link', name=re.compile(r'^Accounts Center(?:\s|$)')).filter(visible=True)
+    # 新旧卡片共用名称规则；点击前仍核对唯一入口、目标域名和路径。
+    link = _accounts_center_links(page)
     expect(link).to_have_count(1, timeout=timeout_ms)
     href = link.get_attribute('href')
     if (not _settings_url(page.url) or not href or not _center_url(urljoin(page.url, href), '')

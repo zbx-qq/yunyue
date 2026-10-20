@@ -1,4 +1,4 @@
-"""按数字文件名分配本地头像；分配记录独立于注册提交检查点。"""
+"""按数字文件名循环分配本地图片；同环境保留原分配及上传检查点。"""
 import hashlib
 import io
 import os
@@ -23,6 +23,7 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 25_000_000
 MAX_UPLOAD_ATTEMPTS = 3
 AVATAR_STATES = {'reserved', 'uploading', 'preview_ready', 'cancelled', 'saving', 'saved'}
+ASSIGNMENT_COLUMNS = {'environment', 'pool', 'filename', 'digest', 'status', 'attempts', 'expected_signature'}
 
 
 class AvatarError(RuntimeError):
@@ -104,7 +105,31 @@ class AvatarStore:
                 connection.execute('ALTER TABLE assignments ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0')
                 connection.execute('ALTER TABLE assignments ADD COLUMN expected_signature TEXT')
                 connection.execute('PRAGMA user_version=2')
-            elif version != 2:
+                version = 2
+            if version == 2:
+                if {r[1] for r in connection.execute('PRAGMA table_info(assignments)')} != ASSIGNMENT_COLUMNS:
+                    raise AvatarError('头像分配库字段不匹配，请人工核查')
+                # 只解除跨环境文件唯一约束，原环境/摘要/状态/重传预算/特征逐项保留。
+                connection.execute('''CREATE TABLE assignments_v3 (
+                    environment TEXT PRIMARY KEY, pool TEXT NOT NULL, filename TEXT NOT NULL,
+                    digest TEXT NOT NULL, status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, expected_signature TEXT)''')
+                connection.execute('''INSERT INTO assignments_v3
+                    SELECT environment,pool,filename,digest,status,attempts,expected_signature FROM assignments''')
+                connection.execute('''CREATE TABLE pool_cursors (
+                    pool TEXT PRIMARY KEY, last_filename TEXT NOT NULL)''')
+                # v1/v2 尚未循环，原最大编号就是该目录已分配到的位置。
+                cursors = {}
+                for pool, filename in connection.execute('SELECT pool,filename FROM assignments'):
+                    number = _number(filename)
+                    if pool not in cursors or number > _number(cursors[pool]):
+                        cursors[pool] = filename
+                connection.executemany('INSERT INTO pool_cursors VALUES (?,?)', cursors.items())
+                connection.execute('DROP TABLE assignments')
+                connection.execute('ALTER TABLE assignments_v3 RENAME TO assignments')
+                connection.execute('CREATE INDEX assignments_pool ON assignments(pool,filename)')
+                connection.execute('PRAGMA user_version=3')
+            elif version != 3:
                 raise AvatarError('头像分配库版本不匹配，请人工核查')
             yield connection
             connection.commit()
@@ -146,17 +171,28 @@ class AvatarStore:
                 _number(filename)
                 image_payload(self.directory / filename, digest)
                 return AvatarReservation(pool, environment, filename, digest)
-            used = connection.execute('SELECT filename FROM assignments WHERE pool=?', (self.pool,)).fetchall()
-            last = max((_number(row[0]) for row in used), default=0)
-            candidates = [p for p in self._candidates() if _number(p.name) > last]
+            cursor = connection.execute('SELECT last_filename FROM pool_cursors WHERE pool=?', (self.pool,)).fetchone()
+            if cursor is None:
+                if connection.execute('SELECT 1 FROM assignments WHERE pool=? LIMIT 1', (self.pool,)).fetchone():
+                    raise AvatarError('头像循环位置缺失，请核查原分配记录')
+                last = 0
+            else:
+                last = _number(cursor[0])
+                if not connection.execute('SELECT 1 FROM assignments WHERE pool=? AND filename=? LIMIT 1',
+                                          (self.pool, cursor[0])).fetchone():
+                    raise AvatarError('头像循环位置与原分配不一致，请人工核查')
+            candidates = self._candidates()
             if not candidates:
-                raise AvatarError('头像已用完或没有可用数字编号图片，请补充更大编号，不会循环复用')
-            selected = candidates[0]
+                raise AvatarError('没有可用数字编号头像，请检查图片目录')
+            selected = next((p for p in candidates if _number(p.name) > last), candidates[0])
             _, digest = image_payload(selected)
             if environment is None:
                 return selected.name
             connection.execute('INSERT INTO assignments (environment,pool,filename,digest,status) VALUES (?,?,?,?,?)',
                                (environment, self.pool, selected.name, digest, 'reserved'))
+            connection.execute('''INSERT INTO pool_cursors(pool,last_filename) VALUES (?,?)
+                ON CONFLICT(pool) DO UPDATE SET last_filename=excluded.last_filename''',
+                               (self.pool, selected.name))
             return AvatarReservation(self.pool, environment, selected.name, digest)
 
     def payload(self, reservation):

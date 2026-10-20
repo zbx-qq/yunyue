@@ -1,4 +1,4 @@
-"""封面图复用文件校验和事务分配，但使用独立数据库及业务错误。"""
+"""背景图复用文件校验和循环分配，使用独立数据库、循环位置及业务错误。"""
 from pathlib import Path
 
 from account_creation.avatar_files import AvatarError, AvatarReviewRequired, AvatarStore

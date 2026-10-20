@@ -11,6 +11,7 @@ from account_creation.avatar_files import (
 )
 from account_creation.avatar_save import avatar_dialog, cancel_failed_upload, save_preview_and_verify, verify_saved_avatar
 from account_creation.profile_home import _facebook_page, open_own_profile
+from account_creation.page_scroll import keep_profile_at_top
 from account_creation.registration import RegistrationReviewRequired
 from shared.browser_control import bounded_browser_call
 from shared.environment_lock import EnvironmentInUse, environment_lock
@@ -34,6 +35,7 @@ PREVIEW_READY = r'''() => {
 }'''
 
 
+@keep_profile_at_top(AvatarReviewRequired)
 def upload_profile_picture(page, reservation, store, *, timeout_ms=30000):
     """文件来自持久化分配；只发送一次文件选择，确认预览后返回。"""
     payload = store.payload(reservation)  # 在网页操作前重新验证原图，避免中途换图。
@@ -116,6 +118,7 @@ def upload_avatar_in_environment(environment_id, config=None, *, directory=DEFAU
         raise AvatarError('环境正被其他业务占用，未执行头像上传') from None
 
 
+@keep_profile_at_top(AvatarReviewRequired)
 def upload_and_save_profile_picture(page, reservation, store, *, timeout_ms=30000):
     """失败后 Cancel 并重传同图；首次加两次重传的预算跨进程保存。"""
     store.payload(reservation)

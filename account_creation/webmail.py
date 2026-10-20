@@ -1,5 +1,6 @@
 """指定环境的邮箱登录、邀请注册及提交后的本人主页导航。"""
 import argparse
+from contextlib import nullcontext
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -8,6 +9,8 @@ from urllib.parse import urlsplit
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, sync_playwright
 
 from account_creation import profiles
+from account_creation.api_diagnostics import attach_diagnostic
+from account_creation.api_rate_limit import browser_start_slot
 from account_creation.browser_permissions import NotificationPermissionError, allow_facebook_notifications
 from account_creation.avatar_files import AvatarError, AvatarReviewRequired, AvatarStore, DEFAULT_AVATAR_DIRECTORY
 from account_creation.avatar_upload import upload_and_save_profile_picture
@@ -44,6 +47,14 @@ class WebmailLoginError(RuntimeError):
     """固定的脱敏原因；不携带密码、网页内容或控制地址。"""
 
 
+class BrowserConnectionError(WebmailLoginError):
+    """浏览器业务开始前的控制连接失败。"""
+
+
+class WebmailEnvironmentBusy(WebmailLoginError):
+    """保持WebmailLoginError兼容，同时向批量入口区分环境锁占用。"""
+
+
 @dataclass(frozen=True)
 class WebmailCredentials:
     email: str = field(repr=False)
@@ -71,6 +82,7 @@ class WebmailLoginResult:
     totp_next_status: str | None = None
     totp_done_status: str | None = None
     facebook_home_status: str | None = None
+    completed_on: str | None = None
 
 
 def _validate_credentials(credentials):
@@ -176,11 +188,14 @@ def login_webmail_page(page, credentials, *, timeout_ms=30000):
 def login_webmail_in_environment(environment_id, config=None, *, base_url=profiles.DEFAULT_BASE_URL, api_key=None,
                                 open_invitation=False, target_business=None, submit_profile=False,
                                 avatar_directory=DEFAULT_AVATAR_DIRECTORY,
-                                background_directory=DEFAULT_BACKGROUND_DIRECTORY):
+                                background_directory=DEFAULT_BACKGROUND_DIRECTORY, current_profile_name=None,
+                                stagger_start=False, on_window_opened=None):
     """持有公共环境锁，打开用户指定环境一次，保留浏览器和页面供查看。"""
     if not isinstance(environment_id, str) or not environment_id.strip():
         raise profiles.ProfileValidationError("请提供已创建环境的 ID")
     environment_id = environment_id.strip()
+    if current_profile_name is not None and not submit_profile:
+        raise profiles.ProfileValidationError('当前页面姓名参数只支持完整流程的已有注册续跑')
     credentials = credentials_from_config(config)
     if submit_profile:
         registration_identity(config)
@@ -190,7 +205,8 @@ def login_webmail_in_environment(environment_id, config=None, *, base_url=profil
         with environment_lock(environment_id):
             if submit_profile:
                 registration_state = RegistrationState(environment_id)
-                registration_data = registration_state.prepare(config, resume=True)
+                resume_options = {'require_submitted': True} if current_profile_name is not None else {}
+                registration_data = registration_state.prepare(config, resume=True, **resume_options)
                 avatar_store = AvatarStore(avatar_directory)
                 cover_store = CoverStore(background_directory)
                 operation_names = (
@@ -203,15 +219,29 @@ def login_webmail_in_environment(environment_id, config=None, *, base_url=profil
                 workflow = Workflow(environment_id, registration_state, registration_data,
                                     avatar_store, cover_store,
                                     SimpleNamespace(**{name: globals()[name] for name in operation_names}),
-                                    base_url=base_url, api_key=api_key)
+                                    base_url=base_url, api_key=api_key, current_profile_name=current_profile_name)
                 workflow.fresh_registration()
                 workflow.prepare_images()
-            endpoint = client.start_environment(environment_id)
+            with browser_start_slot(base_url) if stagger_start else nullcontext():
+                endpoint = client.start_environment(environment_id)
+            if on_window_opened is not None:
+                on_window_opened()
             with sync_playwright() as playwright:
                 try:
-                    browser = playwright.chromium.connect_over_cdp(endpoint, timeout=30000)
+                    try:
+                        browser = playwright.chromium.connect_over_cdp(endpoint, timeout=30000)
+                    except PlaywrightTimeout as exc:
+                        # 只在内存分类库的固定阶段标记，不输出/持久化异常或控制URL。
+                        reason = ('cdp_initialize_timeout' if '<ws connected>' in str(exc).casefold()
+                                  else 'cdp_connect_timeout')
+                        raise attach_diagnostic(BrowserConnectionError('浏览器控制连接超时，未执行业务'),
+                                                'browser_connect', reason) from None
+                    except PlaywrightError:
+                        raise attach_diagnostic(BrowserConnectionError('浏览器控制连接失败，未执行业务'),
+                                                'browser_connect', 'cdp_connection_failed') from None
                     if not browser.contexts:
-                        raise WebmailLoginError("浏览器没有可用上下文，未提交登录")
+                        raise attach_diagnostic(BrowserConnectionError('浏览器没有可用上下文，未提交登录'),
+                                                'browser_connect', 'context_missing')
                     if open_invitation:
                         allow_facebook_notifications(browser.contexts[0])
                     if submit_profile:
@@ -226,7 +256,7 @@ def login_webmail_in_environment(environment_id, config=None, *, base_url=profil
                     raise WebmailLoginError("浏览器控制连接失败，未能确认登录结果") from None
             return WebmailLoginResult(environment_id, status, 'opened' if open_invitation else None)
     except EnvironmentInUse:
-        raise WebmailLoginError("环境正被其他业务占用，本次未打开浏览器或登录") from None
+        raise WebmailEnvironmentBusy("环境正被其他业务占用，本次未打开浏览器或登录") from None
 
 
 def main(argv=None):

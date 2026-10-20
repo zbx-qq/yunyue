@@ -6,6 +6,7 @@ from playwright.sync_api import Error as PlaywrightError, expect
 from account_creation.profile_home import _facebook_page
 from account_creation.settings_navigation import SettingsNavigationReviewRequired, _confirm_settings, _settings_url
 from account_creation.totp_setup import _guard
+from account_creation.two_factor_dom import active_elements
 from shared.browser_control import bounded_browser_call
 
 
@@ -25,10 +26,12 @@ def return_to_facebook_home(page, *, settings_page=None, timeout_ms=30000):
         raise ReturnHomeReviewRequired('Done 尚未确认点击，未开始返回首页')
     try:
         _guard(page)
-        back = page.get_by_role('button', name='Back to Facebook Settings', exact=True).filter(visible=True)
+        expect(active_elements(page.get_by_role('button', name='Done', exact=True))).to_have_count(0, timeout=timeout_ms)
+        # 窗口尺寸已前移到环境创建/启动参数；Done后直接退出，不再临时缩放。
+        back = active_elements(page.get_by_role('button', name='Back to Facebook Settings', exact=True))
         expect(back).to_have_count(1, timeout=timeout_ms)
         expect(back).to_be_enabled(timeout=timeout_ms)
-        expect(page.get_by_role('button', name='Done', exact=True).filter(visible=True)).to_have_count(0, timeout=timeout_ms)
+        expect(active_elements(page.get_by_role('button', name='Done', exact=True))).to_have_count(0, timeout=timeout_ms)
         _guard(page)
         setattr(page, '_yunyue_return_home_attempted', True)
         back.click(timeout=timeout_ms)

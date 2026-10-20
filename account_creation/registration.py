@@ -73,6 +73,14 @@ def registration_identity(config=None):
     return first_name, last_name, email.strip(), password
 
 
+def normalize_current_profile_name(value):
+    """用户明确提供的改名，仅用于已有提交记录的页面核对，不改原身份摘要。"""
+    if (not isinstance(value, str) or len(value) > 200 or len(value.split()) != 2
+            or any(ord(c) < 32 for c in value)):
+        raise profiles.ProfileValidationError('当前页面姓名需要英文名和姓两个词，不能包含控制字符')
+    return ' '.join(value.split())
+
+
 class RegistrationState:
     """调用方需在公共环境锁内使用；文件不保存姓名、邮箱或密码。"""
     def __init__(self, environment_id, directory=None):
@@ -102,7 +110,7 @@ class RegistrationState:
                 except OSError:
                     pass
 
-    def prepare(self, config=None, today=None, *, resume=False):
+    def prepare(self, config=None, today=None, *, resume=False, require_submitted=False):
         first, last, email, password = registration_identity(config)
         today = execution_date() if today is None else today
         identity = hashlib.sha256((email.casefold() + '\0' + first + '\0' + last).encode()).hexdigest()
@@ -113,6 +121,8 @@ class RegistrationState:
                     raise ValueError
                 if record.get('status') not in {'prepared', 'submitting', 'submitted_needs_review', 'profile_home_opened'}:
                     raise ValueError
+                if require_submitted and record['status'] == 'prepared':
+                    raise RegistrationReviewRequired('当前页面姓名参数仅用于已有注册提交记录的续跑，未开始新注册')
                 if record.get('status') != 'prepared' and not resume:
                     raise RegistrationReviewRequired('该环境已有提交检查点，请先人工核查，禁止自动重复注册')
                 if record.get('identity') != identity:
@@ -122,6 +132,8 @@ class RegistrationState:
                 raise RegistrationError('注册检查点无法读取，请先人工核查') from None
             self.record = record
         else:
+            if require_submitted:
+                raise RegistrationReviewRequired('缺少原注册提交记录，未按当前页面姓名创建新记录或注册')
             birthday = random_birthday(today)
             self._save({'version':1, 'identity':identity, 'birthday':birthday.isoformat(), 'status':'prepared'})
         if self.record['status'] == 'prepared' and not 25 <= age_on(birthday, today) < 50:

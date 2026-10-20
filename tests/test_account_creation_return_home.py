@@ -169,7 +169,10 @@ class ReturnHomeTests(unittest.TestCase):
         self.page.wait_for_load_state()
         self.page._yunyue_totp_done_clicked = True
         self.page.locator('button').evaluate("e=>e.onclick=()=>recordAction('back').then(()=>window.close())")
-        with patch.object(nav, 'bounded_browser_call', side_effect=lambda p, method, timeout: getattr(p, method)()):
+        original_call = nav.bounded_browser_call
+        def control(p, method, *args, **kwargs):
+            return getattr(p, method)() if method == 'bring_to_front' else original_call(p, method, *args, **kwargs)
+        with patch.object(nav, 'bounded_browser_call', side_effect=control):
             result = self.go_home(settings_page=original)
         self.assertIs(result, original)
         self.assertTrue(self.page.is_closed())
@@ -233,6 +236,72 @@ class ReturnHomeTests(unittest.TestCase):
         with self.assertRaises(nav.ReturnHomeReviewRequired):
             self.go_home()
         self.assertEqual(self.events, ['back', 'home'])
+
+    def test_done_then_x_and_home_without_any_window_resize(self):
+        self.page.set_content('''<div role="dialog" aria-modal="true"><button id="done"
+          onclick="recordAction('done').then(()=>this.parentElement.remove())">Done</button></div>
+          <button aria-label="Back to Facebook Settings" onclick="recordAction('back').then(()=>location.href=
+          'https://www.facebook.com/settings/')">×</button>''')
+        self.page._yunyue_totp_done_clicked = False
+        with patch.object(nav, 'bounded_browser_call', side_effect=AssertionError('no window control after Done')) as control:
+            with self.assertRaises(nav.ReturnHomeReviewRequired):
+                self.go_home()
+            control.assert_not_called()
+            self.page.locator('#done').click()
+            self.page.get_by_role('dialog').wait_for(state='detached')
+            self.page._yunyue_totp_done_clicked = True
+            self.assertIs(self.go_home(), self.page)
+            control.assert_not_called()
+        self.assertEqual(self.events, ['done', 'back', 'home'])
+
+    def test_startup_window_size_reveals_x_and_home_keeps_bounds(self):
+        from account_creation.profiles import STARTUP_LAUNCH_ARGS
+        browser = self.driver.chromium.launch(headless=True, args=list(STARTUP_LAUNCH_ARGS))
+        self.addCleanup(browser.close)
+        context = browser.new_context(no_viewport=True)
+        self.addCleanup(context.close)
+        context.route('**/*', self.route)
+        context.expose_function('recordAction', lambda action: self.events.append(action))
+        self.page = context.new_page()
+        self.page.goto(CENTER)
+        self.page._yunyue_totp_done_clicked = True
+        session = context.new_cdp_session(self.page)
+        window_id = session.send('Browser.getWindowForTarget')['windowId']
+        before = session.send('Browser.getWindowBounds', {'windowId': window_id})['bounds']
+        self.assertEqual((before['width'], before['height']), (1920, 1080))
+        self.page.add_style_tag(content='''#back {display:none}
+            @media (min-width: 800px) and (min-height: 800px) {#back {display:block}}''')
+        self.assertTrue(self.page.locator('#back').is_visible())
+        with patch.object(nav, 'bounded_browser_call', side_effect=AssertionError('no window control after Done')) as control:
+            self.assertIs(self.go_home(), self.page)
+            control.assert_not_called()
+        bounds = session.send('Browser.getWindowBounds', {'windowId': window_id})['bounds']
+        self.assertEqual((bounds['width'], bounds['height']), (1920, 1080))
+        session.detach()
+        self.assertEqual(self.events, ['back', 'home'])
+
+    def test_hidden_old_x_does_not_compete_with_active_return_button(self):
+        self.page.locator('#back').evaluate('''e=>{const panel=document.createElement('div');
+            panel.setAttribute('aria-hidden','true');panel.append(e.cloneNode(true));document.body.append(panel)}''')
+        self.assertIs(self.go_home(), self.page)
+        self.assertEqual(self.events, ['back', 'home'])
+
+    def test_still_present_done_does_not_click_x(self):
+        self.page.set_content('<button>Done</button><button aria-label="Back to Facebook Settings">×</button>')
+        with patch.object(nav, 'bounded_browser_call') as control:
+            with self.assertRaises(nav.ReturnHomeReviewRequired):
+                self.go_home()
+        control.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_hidden_x_stops_without_resizing_or_guessing_another_close(self):
+        self.page.locator('#back').evaluate("e=>e.hidden=true")
+        self.page.locator('body').evaluate("e=>e.insertAdjacentHTML('beforeend','<button aria-label=Close>Other close</button>')")
+        with patch.object(nav, 'bounded_browser_call', side_effect=AssertionError('no window control')) as control:
+            with self.assertRaises(nav.ReturnHomeReviewRequired):
+                self.go_home()
+            control.assert_not_called()
+        self.assertEqual(self.events, [])
 
 
 if __name__ == '__main__':

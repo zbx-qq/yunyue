@@ -1,7 +1,7 @@
 import base64
 import io
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -27,10 +27,13 @@ class AppendRemarkTests(unittest.TestCase):
             expected = original if original.endswith('|') else original + '|'
             self.assertEqual(remarks.append_totp_key(original, FAKE_KEY), expected)
 
-    def test_different_key_or_same_text_in_middle_preserves_all_prior_content(self):
-        for original in (PREFIX + '|OLD-KEY|', PREFIX + '|' + FAKE_KEY.reveal() + '|other-field'):
-            expected = original + ('' if original.endswith('|') else '|') + FAKE_KEY.reveal() + '|'
-            self.assertEqual(remarks.append_totp_key(original, FAKE_KEY), expected)
+    def test_different_key_preserves_all_prior_content(self):
+        original = PREFIX + '|OLD-KEY|'
+        self.assertEqual(remarks.append_totp_key(original, FAKE_KEY), original + FAKE_KEY.reveal() + '|')
+
+    def test_same_key_in_middle_is_not_duplicated(self):
+        with self.assertRaises(remarks.ProfileRemarkReviewRequired):
+            remarks.append_totp_key(PREFIX + '|' + FAKE_KEY.reveal() + '|other-field', FAKE_KEY)
 
     def test_invalid_types_and_oversized_remark_stop(self):
         for original, key in ((None, FAKE_KEY), (PREFIX, 'raw-key'), ('x' * 20000, FAKE_KEY)):
@@ -41,6 +44,9 @@ class AppendRemarkTests(unittest.TestCase):
 
 class RemarkApiTests(unittest.TestCase):
     def setUp(self):
+        slot = patch.object(remarks.profiles.AdsPowerProfileClient, 'api_slot', side_effect=nullcontext)
+        slot.start()
+        self.addCleanup(slot.stop)
         self.session = MagicMock()
         self.session.__enter__.return_value = self.session
         patcher = patch.object(remarks.requests, 'Session', return_value=self.session)
@@ -144,11 +150,13 @@ class SaveRemarkTests(unittest.TestCase):
         self.assertEqual(self.save(), 'verified')
         self.client.set_remark.assert_not_called()
 
-    def test_same_key_without_final_pipe_only_adds_final_pipe(self):
+    def test_same_key_without_final_pipe_stops_readonly_without_rewriting(self):
         original = self.expected[:-1]
         self.client.get_remark.side_effect = [original, original, self.expected]
-        self.save()
-        self.client.set_remark.assert_called_once_with('fake-env', self.expected)
+        with self.assertRaises(remarks.ProfileRemarkReviewRequired) as caught:
+            self.save()
+        self.assertEqual(caught.exception.diagnostic.reason, 'separator_missing')
+        self.client.set_remark.assert_not_called()
 
     def test_changed_remark_before_write_stops_without_overwriting(self):
         self.client.get_remark.side_effect = [PREFIX, PREFIX + '|manual-change']

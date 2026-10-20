@@ -1,12 +1,97 @@
 # AdsPower 环境创建
 
-当前实现 AdsPower 本地 V1 API 创建独立浏览器环境、独立代理检测、Playwright 邮箱登录、邀请入口打开、注册资料填写/单次提交、本人主页导航、头像上传保存与核查，以及顺序背景图上传、Save changes 和刷新核查。环境创建返回 `CreatedProfile.environment_id`，邮箱登录可直接使用这个 ID。不带注册参数时仍停在个人资料创建页面；其余资料完善、2FA 创建和任务消费者尚未实现。
+当前实现 AdsPower 本地 V1 API 创建独立浏览器环境、独立代理检测、邮箱邀请注册、本人主页、头像/背景保存核查，以及账号中心2FA设置与返回首页。完整入口支持按环境断点续跑；批量入口读取外部账号文件，默认在窗口打开15秒后启动下一项，前面任务继续执行。尚未接入生产消费者，真实页面兼容性继续由用户手动联调。
+
+## 账号创建队列适配器（2026-10-20）
+
+入口为 `account_creation.queue_adapter:create_adapter`，接口与 `docs/account-queue.md` 一致，不导入队列包、不读取 Google 表格、不修改表格 status。
+
+```python
+adapter = create_adapter(runtime)
+result = adapter.execute(task_id=task_id, config=config, environment_id=existing_id,
+                         on_environment_created=save_environment_id)
+metadata = adapter.query_environment(environment_id=actual_environment_id)
+```
+
+`runtime` 必须显式指定 `base_url`、`batch_database`、`avatar_directory`、`background_directory`，后三项为绝对路径；可选 `target_business` 沿用邀请筛选。AdsPower 鉴权沿用原 `ADSPOWER_API_KEY`，不从表格读取。`batch_database` 必须指向当前项目原 `work/account_creation/batch/tasks.sqlite3`，执行前只读核对原库、版本/字段及 `.initialized` 哨兵；缺失或换库时停止，适配器不初始化新库。部署迁移须保留原业务 work 目录及注册、图片、workflow、锁记录，不能仅更换配置中的数据库路径。
+
+`config` 使用全部六个既有字段 `remark/email_password/full_name/proxy/name/group_id`，不修改全局 `PROFILE_CONFIG`。`task_id` 使用队列生成的 `account-` 加64位摘要，在原业务库中关联原邮箱摘要。资料、环境名、分组、服务或图片目录与原绑定不一致时返回 `review`，不改指纹或重建；例如队列生成的 sheet-name 与旧手动 batch-name 不同仍须核查。已有环境必须与原索引一致，表格编号空白不改变此规则；创建结果不明仍保留原人工核实绑定入口。
+
+新建 ID 先由原 BatchStore 保存为 ready 并回读，再同步通知 `on_environment_created`，之后才分配图片或执行网页业务。已有 ready/完成项同样通知，以补齐队列绑定；回调异常立即抛出固定脱敏错误，原 ID 保留，后续重试复用它。同步调用原 `execute_with_retries`，不新建业务子进程，保留20秒/追加3次预算、原环境锁及窗口冷却；此入口本身不提供原手动批量的15秒并发派发。
+
+结果只含 `outcome/environment_id/completed_on/reason/diagnostic`。`completed` 为全流程完成并已关闭；`close_pending` 为业务完成但关闭待核查；`failed/review` 不能算完成。首次本人首页核查成功时，`home=done` 与北京时间日期在同一原子 workflow 检查点保存，完整结果将日期传入批量索引，业务 completed/日期先可靠落盘才关闭。批量库升至v3，保留全部原账号/环境/状态，新增可空日期及队列摘要关联表。跨日续跑、批量写盘中断恢复、关闭重试返回首次日期；历史 home/批量已完成但无日期证据时明确返回 `completed_on=None`，不猜今天或以文件时间推算，也不为补日期重跑业务。
+
+`query_environment` 只按真实环境 ID 请求 `/api/v1/user/list`，要求恰好一项 `user_id` 准确匹配，返回正整数串 `serial_number`；沿用原鉴权、超时、限速，不创建/启动环境。失败只抛出可补查的固定错误。环境 ID、表格行号、图片编号均不能替代此数字编号。真实 AdsPower/Google 联调仍待单独授权，本次仅离线测试。
+
+## 批量创建与断点续跑
+
+外部UTF-8文本每个非空行固定为以下5个空白分隔字段，示例全部虚构：
+
+```text
+example@example.test fake-mail-password First Last 192.0.2.10:1080:fake-proxy-user:fake-proxy-password
+```
+
+密码和四段代理中不能含空白；邮箱密码不能包含用于备注分隔的`|`。姓名当前只支持名和姓两个词。批量不需要逐个改`PROFILE_CONFIG`，只默认继承其中的`group_id`，也可显式传`--group-id`；每行使用自己的邮箱、密码、姓名和代理。环境名为`batch-`加账号摘要前20位，供创建结果不明时人工查找。正文、账号和凭据不回显、不复制到项目。原文件需保留，以下示例中的路径应替换为实际外部文件路径。
+
+已有账号在Facebook改名后，原清单仍保留首次注册姓名。单项续跑可增加`--current-profile-name "Current Surname"`：只按这个明确的新姓名核对本人主页、设置、2FA和首页，不改变原批量配置或注册身份摘要，也不跳过页面姓名核对。该参数仅能与`--only-row`使用，要求原环境已创建且已有与原资料匹配的注册提交记录；未开始、缺失或prepared检查点均停止，不创建/重新注册。当前姓名仅在本次内存中使用，下次续跑需继续显式提供同一当前姓名；不能直接改原清单的full_name或删除检查点来绕过配置校验。
+
+在PowerShell中运行（初次执行和重跑使用同一命令）：
+
+```powershell
+Set-Location -LiteralPath "C:\Users\Admin\Documents\ChatGPT\云跃"
+.\.venv-webhook\Scripts\python.exe -B -m account_creation.batch --file "C:\Users\Admin\Desktop\accounts.txt"
+```
+
+整份输入先校验，格式错误/重复邮箱会在执行前报行号。创建环境和首次分配头像/背景按原始行号串行准备；每项提交时才创建独立进程和Playwright连接。默认从上一项窗口start成功返回并退出冷却槽起计时15秒，再准备/启动下一项，已启动任务继续执行，无须等其完成。图片从原Custom/background目录各自按数字顺序循环取用，最后一张后回到第一张；同环境始终沿用原图。文件重新排序不改变任务归属；运行资料、分组、API来源或图片目录变化须先核查，不会自动换环境重建。当前命令省略`--workers`；显式1至8只保留旧容量模式（`--workers 1`仍会等待前项完成），不要在需要此启动节奏时沿用旧参数。
+
+第一个通过检查后启动，窗口start成功后在连接CDP和网页业务之前通知协调器；15秒不包含启动前检查或start接口耗时。下一项准备、API排队和启动较慢时实际窗口间隔会更长。打开后很快结束仍等待足够间隔；未打开就失败、已完成项仅需关闭时不额外等待，单个进程异常退出也会继续其他行。跨进程及重跑共用同服务的窗口冷却记录；账号/环境锁和原防重保护不变。已完成并关闭的任务跳过启动，普通独立入口不增加等待。窗口冷却槽与原所有API的1.1秒限速槽分开，等待窗口时备注接口仍可执行。错峰不能保证备注修改一定成功；备注回读、未知写入不重发和固定原因诊断仍保留。
+
+只试跑指定几行可用`--rows 18 19 20`，仍读取并校验整份原清单，仅按原始行号和清单顺序调度所选三项，保留原账号/配置摘要、索引及断点；终端会明确显示本次选择。行号重复、非正整数、空白行或不存在的行均在执行前拒绝整次选择，不静默跳过。`--rows`与`--only-row`、绑定、check-only及单项改名参数互斥；可配合`--status`只读查看所选行。不会创建复制了凭据的新清单。
+
+每行开始和结束输出行号、环境ID和固定阶段原因，最后汇总成功、失败、待核查及待关闭数量。成功必须由完整流程确认返回首页；之后先记完成，再按ID关闭环境。失败/未知结果保留页面，其他账号继续，失败窗口可能逐渐累积。关闭失败会标记“业务已完成，关闭待核查”，重跑只核查关闭，不再执行业务。原单账号webmail命令仍保留页面。
+
+批量中已开始执行的任务若失败，等待20秒后自动按原断点续跑，最多追加3次重试（首次加3次，最多4次执行），成功即停止重试。终端逐次显示原因和“自动重试1/3”等进度；最终汇总每行只计一次。重试不再次创建环境、准备账号或分配图片，使用原配置、环境ID、调度token及全部原检查点；已完成步骤跳过，保存/关键点击结果不明仍先核查，不放宽身份或页面判断。等待前释放账号、执行槽及业务环境锁；默认每项独立进程，其他任务继续启动执行，首次窗口尚未打开就失败也不阻塞下一项。15秒公共窗口冷却仍对重试生效，因此实际重新打开可能晚于20秒；显式--workers旧容量模式仍受其容量限制。
+
+业务已完成但关闭失败，同样最多等待20秒追加3次关闭核查，不再登录或执行网页业务。创建/准备结果待核查、状态配置错误、旧token失效或子进程中断不自动重建或接管。3次上限按本次人工启动中的每行独立计算；耗尽后保留页面和记录，不再自动调度，用户后续手动启动同一命令时获得新一轮预算，防重检查点始终保留。独立webmail/图片入口不新增这层自动重试。本改动不会启动此前已暂停的任务或生产服务，已运行的旧进程需由用户在结束后使用新命令启动才能应用。
+
+查询和小范围运行：
+
+```powershell
+# 只检查清单，无网络、无图片分配、无状态写入
+.\.venv-webhook\Scripts\python.exe -B -m account_creation.batch --file "C:\Users\Admin\Desktop\accounts.txt" --check-only
+# 只查看各行状态和环境ID
+.\.venv-webhook\Scripts\python.exe -B -m account_creation.batch --file "C:\Users\Admin\Desktop\accounts.txt" --status
+# 只执行或续跑原始文件的第3行（不是第3个非空账号）
+.\.venv-webhook\Scripts\python.exe -B -m account_creation.batch --file "C:\Users\Admin\Desktop\accounts.txt" --only-row 3
+```
+
+批量索引位于Git忽略的`work/account_creation/batch/tasks.sqlite3`，保存摘要、环境ID与状态，不保存账号文件原文。不同文件中同邮箱也复用此全局索引；不要删除索引、`.initialized`哨兵、原注册/工作流检查点或图片分配库。账号有未确认的创建请求、环境ID缺失或创建响应后的落盘失败时不会自动重发；人工在AdsPower核实创建结果后，将已存在的环境ID绑定到原始行号：
+
+```powershell
+.\.venv-webhook\Scripts\python.exe -B -m account_creation.batch --file "C:\Users\Admin\Desktop\accounts.txt" --bind-row 3 --environment-id example-existing-id
+```
+
+绑定仅适用于创建待核查任务，先回读该ID的备注，核对本行邮箱/密码前缀及环境唯一归属；本次不运行网页。核实后重跑原批量命令。绑定失败不改记录；无法确认是否创建时继续保留待核查，不能通过删除记录“重试”。只有接口明确拒绝创建才允许下次运行再请求。网页业务始终复用现有`Workflow`核查续跑：提交中不再Submit，保存中先核查，2FA未知阶段不重新初始化绑定。批量自动重试不会修复原有未知弹窗；核查持续失败并耗尽预算后，仍停对应行等待页面证据。
+
+协调器持有跨进程批量锁；子任务另持账号锁、执行槽锁和既有公共环境锁。异常退出保留进度，旧排队token失效后不能执行，仍运行的原任务不会被重复领用；同样并发值重跑时执行槽限制仍生效。子进程池本身损坏会停止给剩余项创建环境，下次重跑核查恢复。API语义参考[关闭浏览器](https://localapi-doc-en.adspower.com/docs/DXam94)与[查询浏览器状态](https://localapi-doc-en.adspower.com/docs/YjFggL)。
+
+### API统一限速与备注失败诊断
+
+账号创建模块的创建、启动、备注查询/更新、关闭与状态查询共用`api_rate_limit`。针对同一API服务，所有进程的请求串行进入同一槽，启动间隔至少1.1秒；网页操作仍可并行。`localhost`、`127.0.0.1`、`local.adspower.net`及`::1`的同端口共用记录，避免两个窗口各自限速却合计超限。记录位于忽略目录`work/account_creation/api_rate_limit`，只存冷却时间和服务摘要；不改变shared接口，也不为其他业务包的请求计数。默认值依据[AdsPower频率限制说明](https://localapi-doc-en.adspower.com/docs/Rdw7Iu)保守设置，不代表后台其他程序的调用也已纳入此槽。
+
+进入请求前先可靠写入冷却时间，并持锁至HTTP请求返回；进程退出后锁由系统释放，已提交的冷却时间仍有效。排队最多90秒；记录损坏、读写失败或系统时钟冲突时停止发请求，不重置文件或绕过限制。限速只控制发起时间，不自动重发创建、启动或写备注。创建因限速槽失败而明确未发送时，与API明确拒绝一样允许下次运行重试；发送结果含糊仍禁止重复创建。
+
+备注错误现在显示具体阶段（原备注读取、写前再次核对、写入、写后回读或续跑只读确认），区分明确限流、认证拒绝、超时、连接失败、HTTP错误、无效响应、环境匹配异常、备注变化及内容不一致，附有效的HTTP状态/API数值码。API原始msg、响应正文、异常原文、密码和密钥都不会写入批量记录。索引在后续用户执行时自动从v1事务升级为v2，只加固定诊断字段，保留任务/环境ID/防重状态；`--status`也可查看新增诊断，旧失败没有历史原因时仍只显示原分类，不能补造原因。
+
+`remark=attempting`表示先前写入结果待核查：续跑只读指定环境备注，核对原完整备注摘要和密钥摘要，吻合后补记完成，不调用更新接口。已存在相同密钥时（包括空格分组/大小写不同）保留原文，只读取核对，不重复追加；密钥在非末段或末尾缺少`|`等异常结构会停止核查，也不为修格式自动重写。首次真正写入仍保留原前缀、补必要分隔符并以`|`结束。写后超时或回读失败时不再次POST；只在后续明确用户恢复执行时核查，不自动恢复已暂停批量。
 
 接口依据：[New Profile](https://localapi-doc-en.adspower.com/docs/XDhI2D)、[代理配置](https://localapi-doc-en.adspower.com/docs/Lb8pOg)、[指纹配置](https://localapi-doc-en.adspower.com/docs/Awy6Dg)。客户端版本和 API 权限尚未在实际目标机器验证。
 
 支持名称（默认 `new`）、分组 ID（默认 `0` 未分组）、备注和独立的 SOCKS5 主机、整数端口及可选代理账号密码。代理不接受混在一起的 URL；上游数据格式到齐后再做解析适配。当前不允许缺少代理时退回本机直连。
 
-默认使用 SunBrowser/Chromium、Windows 10 随机 UA、自动匹配内核、按代理 IP 设置时区与语言、禁用 WebRTC。具体指纹配置尚待用户提供的实际环境规则确认；这些默认值不代表保证注册成功。
+默认使用 SunBrowser/Chromium、Windows 10 随机 UA、自动匹配内核、按代理 IP 设置时区与语言、禁用 WebRTC。按用户指定，新建环境的`fingerprint_config.screen_resolution`固定为`1920_1080`，格式依据[官方指纹参数](https://localapi-doc-en.adspower.com/docs/Awy6Dg)。这些默认值不代表保证注册成功。
+
+启动环境时同时经[Open Browser](https://localapi-doc-en.adspower.com/docs/FFMFMf)的`launch_args`传递`["--window-size=1920,1080"]`，按JSON数组字符串编码GET参数；该Chromium参数控制初始窗口大小，指纹分辨率是另一项配置。保留显示IP信息页及可见窗口。尺寸设置前移后，Done阶段不再临时调整窗口或仿真viewport；已打开的旧窗口不自动重启，旧环境也不调用更新指纹接口。实际AdsPower内核、已保存窗口状态及桌面缩放下的首次启动效果仍由用户手动验证。
 
 `ProfileSpec.to_payload()` 只做本地校验和构造参数，不联网。`AdsPowerProfileClient.create_profile(spec)` 才会发送一次 `POST /api/v1/user/create`。客户端默认连接 `http://local.adspower.net:50325`，可显式指定地址；API 密钥读取外部 `ADSPOWER_API_KEY` 或构造函数参数。模块导入没有联网或启动副作用。
 
@@ -162,9 +247,9 @@
 
 默认读取 `C:\Users\Admin\Desktop\picture\Custom`，不随机、不联网找图或生成图。文件按正整数命名，支持 PNG、JPG/JPEG、WebP、BMP，例如 `1.png`、`2.png`、`10.png`；按数字顺序使用，2 在 10 前面。编号可以不连续，但不能同时放入 `1.png`、`01.jpg` 等相同数字编号。非数字文件名及其他后缀不参与分配，不扫描子目录。水印由用户提前确认，程序不检测或擦除水印。
 
-`avatar_files.AvatarStore` 在 Git 忽略的 `work/account_creation/avatars.sqlite3` 记录目录摘要、环境摘要、数字文件名、文件摘要、尝试次数、视觉核对特征及状态，不保存姓名、邮箱、密码、截图或图片内容/URL。SQLite 事务保证多个进程不会把同一编号分给不同环境。分配即占用，不等待最终保存；注册/上传失败也不释放或转给其他环境。同一环境重试仍用原图，不重新取下一张。旧版分配库在事务内升级到 version 2，保留原有分配，新增尝试次数和核对特征列；不要删除库来升级或重置次数。
+`avatar_files.AvatarStore` 在 Git 忽略的 `work/account_creation/avatars.sqlite3` 记录目录摘要、环境摘要、数字文件名、文件摘要、尝试次数、视觉核对特征及状态，不保存姓名、邮箱、密码、截图或图片内容/URL。按数字顺序循环分给新环境，例如1、2、10、1、2、10；每次分配及循环位置更新在同一SQLite事务内提交，多个进程共用同一位置。注册/上传失败仍保留该环境原分配；同环境重试不推进位置，各环境的上传状态、次数和核对特征独立。预检查只验证下一张，不消耗位置。旧版图片分配库在事务内升级至 version 3，保留全部原记录、状态和预算，解除跨环境图片唯一限制并新增pool_cursors；旧v1/v2从原最大已分配编号继续，已到末尾则下一新环境回到第一张。不要删除库来升级或重置次数。
 
-重试时原图缺失、内容改变或目录改变会停止，不能自动换图。已使用记录不随源图片删除而消失；需要补充图片时追加更大编号，不回头使用后来加入的小编号。图片耗尽时停止，不循环复用；顺序中的下一张损坏时也停止，不默默跳过。不要删除或重置分配库，否则历史使用信息会丢失；跨机器应共同保留同一份分配记录，当前不提供跨机器共享分配服务。
+重试时原图缺失、内容改变或目录改变会停止，不能自动换图。已使用记录不随源图片删除而消失。新环境优先取当前数字位置之后的下一张，没有更大编号时取当前目录最小编号；后来加入的小编号会在回到开头时参与循环。目录没有数字图片、编号重复、下一张损坏或循环位置异常时停止，不默默跳过。不要删除或重置分配库，否则历史使用信息和循环位置会丢失；跨机器应共同保留同一份分配记录，当前不提供跨机器共享分配服务。
 
 图片在打开浏览器前实际解码校验，支持单帧、最大20 MB且不超过2500万像素；扩展名须与内容一致。上传前再次核对文件摘要，并将核对过的同一份字节交给 Playwright，原图片不改写。
 
@@ -180,7 +265,11 @@
 
 首次上传加两次重传，最多3次文件选择，次数跨进程保存。保存前预览加载失败/超时，可点击同一窗口内的 Cancel 并确认窗口关闭，再传原图。点击 Save 后，仅在窗口内出现明确上传/保存失败提示且无进行中标识时才 Cancel 并重传；不能把等待超时直接当失败。缺少 Cancel、窗口无法关闭、到达重传上限、控件结构不明时停止，不取下一张图片。该次数限制不改变环境与文件的对应记录。
 
-保存请求含糊时状态保留 saving；再次运行头像独立入口只检查头像及刷新，不重新上传或再次点 Save。saved 状态同样仅核查，核查成功可再次返回 saved。视觉特征缺失/损坏时停止。注册提交检查点仍独立保护，不因头像失败重新 Submit。退出码6表示结果需要核查，7为文件/分配/上传前错误或重传用完；浏览器和页面保留。
+头像及背景图从进入上传、保存到核查结束，持续保持个人主页最顶端；保存中/已保存的只读核查和独立图片入口同样适用。page_scroll通过滚动监听、动画帧和定时回查，将document及主页main本身/祖先的纵向滚动归零，保留横向位置、无关侧栏和弹窗内部滚动。主页在弹窗下被aria-hidden遮蔽时仍保持；刷新后重新启用，头像大图页暂停，返回原主页后继续。图片步骤返回或异常时清理监听和定时器，不影响后续设置导航；不增加刷新，不更改图像核查条件或单次上传/保存保护，无法确认回顶时保留原记录并停止。完整流程已完成的图片仍跳过，不为回顶而重做核查。
+
+设置导航Your profile、Settings & privacy、Settings（含设置页续跑）仍只在入口缺失时先限时等加载，再回顶一次重查；已找到就继续，重复、禁用、地址不符或点击结果不明时不靠回顶重复点击。仍找不到则保留页面及原断点。
+
+保存请求含糊时状态保留 saving；再次运行头像独立入口只检查头像及刷新，不重新上传或再次点 Save。saved 状态同样仅核查，核查成功再次返回 saved。视觉特征缺失/损坏时停止。注册提交检查点仍独立保护，不因头像失败重新 Submit。退出码6表示结果需要核查，7为文件/分配/上传前错误或重传用完；浏览器和页面保留。
 
 已有注册检查点时，现在可以用同一环境的完整 `--submit-profile` 续跑（见下文）。也保留独立入口，核对本人主页并完成头像上传/保存，或仅核查历史保存结果：
 
@@ -196,13 +285,15 @@
 
 头像确认返回 saved 后，完整 --submit-profile 流程才继续背景图。默认读取 `C:\Users\Admin\Desktop\picture\background`，与头像相同按正整数编号排序（1.png、2.png、10.png）；同样支持 PNG/JPG/JPEG/WebP/BMP、实际解码、文件摘要检查及大小限制。可以用 `--background-directory` 指定其他目录，该参数在完整入口中须与 --submit-profile 一起使用。PROFILE_CONFIG 无需新增字段。
 
-`cover_files.CoverStore` 复用本模块的文件校验/SQLite 分配工具，但使用独立的 `work/account_creation/covers.sqlite3`，背景图分配与头像互不消耗。记录只含环境/目录摘要、文件名、文件摘要、核对特征、尝试次数与状态，不存照片、截图、账号密码或图片URL。不同环境顺序分配下一张，同环境重试沿用原图；已分配原图改变或图片耗尽则停止，不循环、不自动换图。完整流程打开浏览器前预分配两类图片，前面步骤失败也不释放分配。
+`cover_files.CoverStore` 复用本模块的文件校验/SQLite循环分配工具，但使用独立的 `work/account_creation/covers.sqlite3` 和循环位置，背景图与头像互不消耗，图片数量可以不同。记录只含环境/目录摘要、文件名、文件摘要、核对特征、尝试次数与状态，不存照片、截图、账号密码或图片URL。新环境按数字顺序取下一张，最后一张后从第一张循环；同环境重试沿用原图，原图改变或目录无可用图片时停止。完整流程打开浏览器前预分配两类图片，前面步骤失败仍保留原分配。
 
 `cover_upload.upload_and_save_cover` 按语义点击 Add cover photo，已展开不重复点击，再点击唯一可见菜单中的 Upload photo。通过 Playwright 文件选择事件直接传入已验证的文件字节，不操作 Windows 文件窗口。上传前记录已有图片来源；上传后等待唯一可见启用的 Save changes。优先核对唯一 main 内 `img[data-imgperflogname="profileCoverPhoto"]`，不将同图的装饰层、不同地址参数或帖子图片当成另一封面；明确标记存在但未加载时不回退装饰图，多个明确封面节点仍停止。没有该标记的旧版页面保持保守的尺寸/位置筛选，并在比较候选前排除旧来源。
 
 核对截图按图片与祖先裁剪容器、当前视口的交集截取实际可见横幅，不截图被裁掉的原始图片范围；截图时临时隐藏封面拖动区域的相邻提示文字层，完成后恢复。保存前还按横幅比例，对原分配图片的有限裁剪位置做图像特征核对，阈值保持原样。未确认预览、图片不符、不明确候选或错误提示时不保存；代码不调整背景图位置，沿用当前网页位置。
 
 背景图视觉特征按横幅比例归一化后提取，独立于头像的圆形视口。保存前依次记录 preview_ready、预览特征及 saving，然后点击一次 Save changes。等待保存编辑条消失，检查背景图内容，再刷新原主页核对；通过后保存 saved、返回 cover_status='saved'。保存结果不明或已保存状态重跑时仅核查，不重复文件选择或保存。自动图片核查仍为工程相似度规则，不能保证所有视觉场景。
+
+背景图失败现在记录固定阶段和具体原因，保存在原批量索引的`diagnostic`字段，运行输出及`--status`均可查看；独立背景图CLI也显示同样说明。例如“阶段：刷新后核对背景图；原因：当前背景图特征与保存前预览不匹配”。可区分保存栏未消失、刷新超时/HTTP错误、main缺失或歧义、图像缺失/隐藏/未加载、可视尺寸或比例不符、视口覆盖不足、候选歧义、截图失败、核查特征损坏及检查点写入失败。图像轮询超时时报告结束时观察到的固定原因，不宣称它就是服务端根因；不会写入DOM、图片/控制URL、截图、原始异常或账号资料，不更改图像通过阈值。原失败没有记录的原因无法事后补录，需由用户再次续跑取得新诊断；saving/saved仍只核查，不重复上传或保存。
 
 本次给出的 Cancel 为 aria-hidden=true 且 aria-disabled=true，代码不会强点或使用该隐藏取消按钮，也不因保存结果含糊而 Cancel/重传背景图。上传前失败修正后可单独重试，仍用原图；文件选择次数由已有工具限制为最多3次，保存中结果未确认则仅核查。背景图错误退出码8，结果需要核查退出码6。头像或注册失败不会进入背景保存，背景失败也不重做头像或注册。
 
@@ -223,7 +314,7 @@
 
 完整 `--submit-profile` 在背景图返回 saved 后，调用 `settings_navigation.open_settings_page`，依次点击 Your profile → Settings & privacy → Settings。头像菜单已展开时不重复点击头像；按可见角色、准确名称和 Facebook HTTPS `/settings` 入口核对，不依赖动态类名、头像地址或固定账号。独立头像/背景图入口仍只完成各自图片步骤。
 
-点击设置后需同时确认 `/settings` 地址及唯一可见 main。旧版以 main 内 Settings 或 Settings & privacy 标题核对；用户提供的新版标题在侧栏，因此改为共同核对：main 的可访问名称 Settings、其中 Find the setting you need 标题及 Settings search input box、Navigation within settings 侧栏中的一级 Settings & privacy 标题，以及该侧栏内指向准确 HTTPS 账号中心根路径的唯一 Accounts Center 链接。标识允许限时加载；不把页外标题或 URL 单独作为成功证据。通过后返回可选 `settings_status='opened'`；已在确认过的设置页则直接返回。完整流程随后继续下面的双重验证入口导航。
+点击设置后需同时确认 `/settings` 地址及唯一可见 main。旧版以 main 内 Settings 或 Settings & privacy 标题核对；用户提供的新版标题在侧栏，因此改为共同核对：main 的可访问名称 Settings、其中 Find the setting you need 标题及 Settings search input box、Navigation within settings 侧栏中的一级 Settings & privacy 标题，以及该侧栏内指向准确 HTTPS 账号中心根路径的唯一 Accounts Center 链接。卡片可访问名称兼容旧版 Accounts Center 开头（含下方说明）及新版准确的 See more in Accounts Center；排除自身/祖先 aria-hidden=true 的历史副本，新旧入口同时活动仍视为歧义。标识允许限时加载；不把页外标题或 URL 单独作为成功证据。通过后返回可选 `settings_status='opened'`；已在确认过的设置页则直接返回。完整流程随后继续下面的双重验证入口导航。
 
 重跑时若停在当前设置页，恢复器要求注册记录为 profile_home_opened 且有头像/背景完成步骤，再经 Your profile 菜单核对唯一 /me/ 入口姓名，随后关闭菜单，保持设置页继续。不点击 /me/、不重开本人主页、不重做注册或图片；账号不符、布局或记录不足则停止。新版依据用户完整HTML用虚构离线页面验证，真实运行仍由用户联调。缺少确认标识、入口歧义或跳到登录/验证页时退出码6提示设置导航需要核查。
 
@@ -231,7 +322,7 @@
 
 ## 双重验证入口及选择当前 Facebook 账号
 
-设置页确认后，`security_navigation.click_two_factor_entry` 点击 Accounts Center，核对 `https://accountscenter.facebook.com/`。入口的可访问名称包括下方说明文字，所以按 Accounts Center 前缀与准确目标域名/路径共同识别；不依赖动态类名。兼容当前页跳转、新标签页及稍晚打开的弹窗，切到对应窗口继续并保留原页；多个弹窗或跳往其他域名时停止。
+设置页确认后，`security_navigation.click_two_factor_entry` 点击 Accounts Center，核对 `https://accountscenter.facebook.com/`。与设置页核验共用入口名称规则，支持 Accounts Center 前缀及准确的 See more in Accounts Center，再核对唯一活动入口、准确HTTPS域名/根路径和打开方式；不依赖动态类名或仅凭卡片内部文字。兼容当前页跳转、新标签页及稍晚打开的弹窗，切到对应窗口继续并保留原页；多个弹窗或跳往其他域名时停止。
 
 账号中心内点击唯一可见的 Password and security 链接，先核对 `/password_and_security/` 目标，再等待同路径页面和唯一启用的 Two-factor authentication 按钮。只点击该按钮一次并返回所在页面，保留可选 `two_factor_status='clicked'`。完整流程随后继续用户提供的账号选择弹窗；该底层入口函数仍只到点击入口，保持原行为。
 
@@ -281,6 +372,12 @@
 
 ## Enter code、六位验证码、Next 与 Done
 
+Next提交后，成功标题先出现、账号节点稍后出现或同账号暂时重复时，流程限时只读等待；重启续跑也先接回唯一原账号中心窗口并等待核对，不重复Next、备注或绑定。账号不符立即停止；内容一直不完整、成功说明或Done未就绪时，批量结果附固定阶段/原因诊断，便于区分当前阻塞点。旧记录没有的历史诊断不会补造。成功页核对、Done点击和消失均确认后，直接执行下述×及Home；尺寸已前移到环境创建/启动阶段。
+
+`Please re-enter your password`也可能在刚选完账号后出现。完整流程依据原任务的Next检查点区分：尚无Next记录时沿首次密码确认路径执行，只有已开始Next才进入额外密码复核；不能仅凭同名标题判断阶段。首次密码仍使用原password检查点，额外确认使用独立optional.totp_reauth；两者都保留结果不明不重复Continue的保护。账号选择已尝试、首次密码尚未开始的旧失败记录，可在原页面续跑，不需清空状态或重新注册。
+
+Next后若出现`Please re-enter your password`，完整流程先核对本任务Next在途、备注和验证码记录，再确认该密码弹窗的完整说明和原本人验证码面板仍处于校验中。仅此已知分支填写同一注册密码并单次Continue，使用独立`optional.totp_reauth`检查点；不重做早期password步骤或再次Next。Continue结果不明时保留页面，重跑只核查；必须出现本人完整2FA成功页才继续Done。前景账号不符、背景关联不明或密码提交后停在没有明确拒绝的验证码页都停止。若准确本人验证码页显示已知拒绝提示、输入aria-invalid=true且不再校验、Next已启用，下一次手动续跑可重新生成当前周期验证码并单次Next；密码Continue不重发，备注只读核查，不重绑。提交密码的同一次运行遇到拒绝只报告待手动重跑，不自动循环重试；完整成功页才补记额外密码步骤done。批量此类错误显示“Next后的密码再次确认待核查”；旧internal记录不会自动改写。只有用户手动重跑指定行才会续跑，不会因此恢复整批。
+
 只有 `remark_status='verified'` 后，完整流程才调用 `totp_code.fill_totp_setup_code(page, full_name, key)`。再次只读核对设置弹窗账号和密钥与已保存对象一致，然后单次点击 Enter code。在唯一可见模态窗口核对标题 Get your code from your authentication app、姓名/Facebook 标识及六位码说明，按 Enter code 标签找唯一可编辑、type=text、maxlength=6 的空输入框，并核对同窗口 Next 唯一存在。动态 ID/CSS 不参与定位；页外相同按钮不会操作。
 
 本模块用 Python 标准库实现 [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238) 的 SHA-1、30秒、六位 TOTP，不导入邀请业务或新增共享接口/依赖。使用系统 Unix 时间，与显示时区无关；剩余有效期不足8秒时，在限时内等待下一轮。页面检查后重新取时间并填入一次，保留前导零，回读值及输入有效性、核对仍在正确账号验证码页且未跨过有效期，返回可选 `totp_code_status='filled'`。此状态仅表示填写确认，底层填写函数不点击 Next；完整流程继续下段单次 Next，不代表绑定或2FA启用。
@@ -295,7 +392,9 @@
 
 ## Done 后返回 Facebook 首页
 
-完整流程在Done确认点击后调用 `return_home.return_to_facebook_home(page, settings_page=...)`，原设置页引用在进入账号中心前保留。本页Done成功标记必须存在；在账号中心核对唯一可见且启用的 **Back to Facebook Settings**，等待Done入口消失后单次点击。返回Facebook `/settings`地址后，复用已有设置页main/标题检查。若账号中心由页面自身关闭独立窗口，只接回调用方保留的原设置页；不扫描、猜测或主动关闭标签页。
+完整流程按 **Done → 退出账号中心的× → Home** 顺序执行。Done确认点击且入口消失后调用 `return_home.return_to_facebook_home(page, settings_page=...)`；1920×1080已在创建分辨率及初次启动窗口参数中设置，此处不调用CDP窗口缩放或视口仿真。×未就绪时保留页面待核查，不猜其他关闭入口。
+
+×仍按既有可访问名称 **Back to Facebook Settings** 定位，排除自身或祖先`aria-hidden=true`的旧副本，要求唯一可见且启用；不按SVG path或动态CSS猜其他Close。原设置页引用在进入账号中心前保留。返回Facebook `/settings`地址后，复用已有设置页main/标题检查。若账号中心由页面自身关闭独立窗口，只接回调用方保留的原设置页；不扫描、猜测或主动关闭标签页。Done已记录完成、后续返回步骤失败时，续跑优先核查原账号中心页面，不新开首页绕过×，不重复Done或2FA步骤。
 
 在设置页按 **Home** 链接准确名称定位，核对HTTPS Facebook根路径目标及同页打开方式，点击一次，再以根路径、唯一可见main、Your profile按钮及Home链接确认到达首页。返回实际首页Page，结果末尾新增可选 `facebook_home_status='opened'`，随后停止；不会发帖或继续其他页面动作，也不据此判定2FA最终启用结果。两次点击各自提前标记；超时/结果含糊、域名/路径/控件不符时退出码6保留页面和此前检查点，不重试或重复注册。没有新增配置、依赖、独立CLI、凭据存储或共享接口，浏览器保持打开；真实设置/首页结构仍由用户手动联调。
 

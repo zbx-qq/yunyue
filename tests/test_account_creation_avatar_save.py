@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 from playwright.sync_api import Locator, TimeoutError as PlaywrightTimeout, sync_playwright
 
 from account_creation import avatar_files as files, avatar_upload as upload, avatar_verification as visual
-from account_creation.avatar_save import preview_signature
+from account_creation.avatar_save import preview_signature, verify_saved_avatar
 
 
 def drawing(color='navy'):
@@ -170,6 +170,52 @@ class AvatarSavePageTests(unittest.TestCase):
         self.assertEqual(self.store.reserve('example-env'), self.reservation)
         self.assertEqual(self.store.reserve('second-env').filename, '2.png')
         self.assertFalse(self.page.is_closed())
+
+    def test_fresh_and_saved_avatar_hold_top_through_verification_without_resave(self):
+        self.start()
+        def verify_then_restore_position(page, *args, **kwargs):
+            verify_saved_avatar(page, *args, **kwargs)
+            page.evaluate("document.body.style.minHeight='3000px';window.scrollTo(0,800)")
+        with patch('account_creation.avatar_save.verify_saved_avatar', side_effect=verify_then_restore_position), patch.object(upload, 'verify_saved_avatar', side_effect=verify_then_restore_position):
+            for _ in range(2):
+                self.assertEqual(self.run_flow(), 'saved')
+                self.assertEqual(self.page.evaluate('window.scrollY'), 0)
+        self.assertEqual(self.store.state(self.reservation)['status'], 'saved')
+        self.assertEqual(self.counts(), [1, 1, 0])
+
+    def test_avatar_stays_top_during_upload_save_capture_and_reload(self):
+        self.start()
+        self.page.evaluate("document.body.style.minHeight='3000px';window.scrollTo(0,800)")
+        steps = []
+        real_upload, real_click, real_capture = Locator.set_input_files, Locator.click, Locator.screenshot
+        real_reload = self.page.reload
+        def drift_and_check(stage):
+            self.page.evaluate("document.body.style.minHeight='3000px';window.scrollTo(0,800)")
+            self.page.wait_for_timeout(60)
+            self.assertEqual(self.page.evaluate('scrollY'), 0, stage)
+            steps.append(stage)
+        def upload_file(locator, *args, **kwargs):
+            drift_and_check('upload')
+            return real_upload(locator, *args, **kwargs)
+        def click(locator, *args, **kwargs):
+            if locator.get_attribute('aria-label') == 'Save':
+                drift_and_check('save')
+            return real_click(locator, *args, **kwargs)
+        def capture(locator, *args, **kwargs):
+            drift_and_check('capture')
+            return real_capture(locator, *args, **kwargs)
+        def reload(*args, **kwargs):
+            result = real_reload(*args, **kwargs)
+            drift_and_check('reload')
+            return result
+        with patch.object(Locator, 'set_input_files', upload_file), patch.object(Locator, 'click', click), \
+                patch.object(Locator, 'screenshot', capture), patch.object(self.page, 'reload', reload):
+            self.assertEqual(self.run_flow(), 'saved')
+        self.assertTrue({'upload', 'save', 'capture', 'reload'} <= set(steps))
+        self.assertEqual(self.counts(), [1, 1, 0])
+        self.page.evaluate('window.scrollTo(0,800)')
+        self.page.wait_for_timeout(60)
+        self.assertEqual(self.page.evaluate('scrollY'), 800)
 
     def test_crop_tooltip_sibling_is_excluded_from_viewport_and_screenshot(self):
         self.options = {'cropTooltip': True}
@@ -411,7 +457,7 @@ class AvatarStateMigrationTests(unittest.TestCase):
             self.assertEqual(reservation.filename, '1.png')
             self.assertEqual(store.state(reservation)['attempts'], 0)
             with closing(sqlite3.connect(database)) as connection:
-                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 3)
 
 
 if __name__ == '__main__':

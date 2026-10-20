@@ -31,3 +31,6 @@ AES密钥.txt
 
 # Local user-facing handoff copies
 /outputs/
+
+# Local Google Sheets client contains API credentials
+/test.py

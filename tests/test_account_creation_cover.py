@@ -8,9 +8,10 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from PIL import Image, ImageDraw
-from playwright.sync_api import Locator, TimeoutError as PlaywrightTimeout, sync_playwright
+from playwright.sync_api import Error as PlaywrightError, Locator, TimeoutError as PlaywrightTimeout, sync_playwright
 
 from account_creation import avatar_files, cover_files as files, cover_upload as cover, profiles, webmail
+from account_creation.api_diagnostics import ApiDiagnostic, error_diagnostic
 from shared.environment_lock import EnvironmentInUse
 
 
@@ -32,7 +33,7 @@ class CoverFileTests(unittest.TestCase):
         self.database = self.root / 'covers.sqlite3'
         self.store = files.CoverStore(self.images, self.database)
 
-    def test_numeric_order_same_environment_and_exhaustion(self):
+    def test_numeric_order_same_environment_and_wrap(self):
         for number in (10, 1, 2):
             image(self.images / f'{number}.png')
         self.assertEqual(self.store.check_available(), '1.png')
@@ -40,8 +41,14 @@ class CoverFileTests(unittest.TestCase):
         self.assertEqual(self.store.reserve('second').filename, '2.png')
         self.assertEqual(files.CoverStore(self.images, self.database).reserve('first').filename, '1.png')
         self.assertEqual(self.store.reserve('third').filename, '10.png')
+        self.assertEqual(self.store.check_available(), '1.png')
+        self.assertEqual(self.store.reserve('fourth').filename, '1.png')
+        self.assertEqual(self.store.reserve('fifth').filename, '2.png')
+        self.assertEqual(self.store.reserve('first').filename, '1.png')
+
+    def test_empty_directory_error_uses_cover_wording(self):
         with self.assertRaises(files.CoverError) as caught:
-            self.store.reserve('fourth')
+            self.store.check_available()
         self.assertIn('背景图', str(caught.exception))
         self.assertNotIn('头像', str(caught.exception))
 
@@ -53,6 +60,18 @@ class CoverFileTests(unittest.TestCase):
         self.assertEqual(self.store.reserve('example').filename, '1.png')
         self.assertEqual(self.store.reserve('second').filename, '2.png')
         self.assertEqual(avatar.reserve('example').filename, '1.png')
+
+    def test_independent_pools_with_different_lengths_wrap_separately(self):
+        image(self.images / '1.png')
+        image(self.images / '2.png')
+        avatar_dir = self.root / 'avatars'
+        avatar_dir.mkdir()
+        image(avatar_dir / '5.png')
+        avatar = avatar_files.AvatarStore(avatar_dir, self.root / 'avatars.sqlite3')
+        self.assertEqual([avatar.reserve(f'env-{i}').filename for i in range(5)], ['5.png'] * 5)
+        self.assertEqual([self.store.reserve(f'env-{i}').filename for i in range(5)],
+                         ['1.png', '2.png', '1.png', '2.png', '1.png'])
+        self.assertEqual(files.CoverStore(self.images, self.database).check_available(), '2.png')
 
     def test_changed_file_or_directory_does_not_switch_to_next_picture(self):
         image(self.images / '1.png')
@@ -103,6 +122,29 @@ class CoverPageTests(unittest.TestCase):
         self.context.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html', body=self.fixture()))
         self.page = self.context.new_page()
         self.original = 'https://www.facebook.com/example.surname'
+
+    def test_missing_cover_entry_appears_after_top_retry_before_first_click(self):
+        self.page.goto(self.original)
+        self.page.evaluate('''() => {
+            const add=document.querySelector('[aria-label="Add cover photo"]');add.hidden=true;
+            window.topRetries=0;const original=window.scrollTo.bind(window), click=add.onclick;
+            window.scrollTo=(...args)=>{topRetries++;original(...args);add.hidden=false;};
+            add.onclick=()=>{localStorage.setItem('resetsBeforeAdd',topRetries);click();};
+        }''')
+        self.assertEqual(cover.upload_and_save_cover(self.page, self.reservation, self.store, timeout_ms=1000), 'saved')
+        self.assertEqual(self.page.evaluate("localStorage.getItem('resetsBeforeAdd')"), '1')
+        self.assertEqual(self.page.evaluate("localStorage.getItem('uploads')"), '1')
+
+    def test_still_missing_cover_entry_preserves_reservation_without_upload_or_save(self):
+        self.page.goto(self.original)
+        self.page.locator('[aria-label="Add cover photo"]').evaluate('e=>e.hidden=true')
+        self.page.evaluate('() => {window.topRetries=0;window.scrollTo=()=>topRetries++;}')
+        before = self.store.state(self.reservation)
+        with self.assertRaises(files.CoverReviewRequired):
+            cover.upload_and_save_cover(self.page, self.reservation, self.store, timeout_ms=300)
+        self.assertEqual(self.page.evaluate('topRetries'), 1)
+        self.assertEqual(self.store.state(self.reservation), before)
+        self.assertIsNone(self.page.evaluate("localStorage.getItem('uploads')"))
 
     def fixture(self):
         buffer = io.BytesIO()
@@ -173,6 +215,51 @@ class CoverPageTests(unittest.TestCase):
         self.assertEqual(self.store.state(self.reservation)['status'], 'saved')
         self.assertFalse(self.page.is_closed())
 
+    def test_cover_stays_top_during_upload_save_capture_refresh_and_saved_resume(self):
+        self.start()
+        self.page.evaluate("document.body.style.minHeight='3000px';window.scrollTo(0,800)")
+        steps = []
+        real_click, real_capture, real_reload = Locator.click, self.page.screenshot, self.page.reload
+        def drift_and_check(stage):
+            self.page.evaluate("document.body.style.minHeight='3000px';window.scrollTo(0,800)")
+            self.page.wait_for_timeout(60)
+            self.assertEqual(self.page.evaluate('scrollY'), 0, stage)
+            steps.append(stage)
+        def click(locator, *args, **kwargs):
+            name = locator.get_attribute('aria-label') or locator.inner_text()
+            if name in {'Add cover photo', 'Upload photo', 'Save changes'}:
+                drift_and_check(name)
+            return real_click(locator, *args, **kwargs)
+        def capture(*args, **kwargs):
+            drift_and_check('capture')
+            return real_capture(*args, **kwargs)
+        def reload(*args, **kwargs):
+            result = real_reload(*args, **kwargs)
+            drift_and_check('reload')
+            return result
+        with patch.object(Locator, 'click', click), patch.object(self.page, 'screenshot', capture), \
+                patch.object(self.page, 'reload', reload):
+            self.assertEqual(self.run_flow(), 'saved')
+            self.assertEqual(self.run_flow(), 'saved')
+        self.assertTrue({'Add cover photo', 'Upload photo', 'Save changes', 'capture', 'reload'} <= set(steps))
+        self.assertEqual(steps.count('Save changes'), 1)
+        self.assertEqual(steps.count('reload'), 2)
+        self.assertEqual(self.counts(), [1, 1, 0])
+        self.page.evaluate('window.scrollTo(0,800)')
+        self.page.wait_for_timeout(60)
+        self.assertEqual(self.page.evaluate('scrollY'), 800)
+
+    def test_unconfirmed_top_has_fixed_diagnostic_and_does_not_upload(self):
+        self.start()
+        self.page.evaluate('''() => {document.body.style.minHeight='3000px';window.scrollTo(0,800);
+            window.scrollTo=()=>{};document.scrollingElement.scrollTo=()=>{};}''')
+        before = self.store.state(self.reservation)
+        with self.assertRaises(files.CoverReviewRequired) as caught:
+            self.run_flow()
+        self.assertEqual(caught.exception.diagnostic, ApiDiagnostic('cover_scroll', 'cover_scroll_failed'))
+        self.assertEqual(self.store.state(self.reservation), before)
+        self.assertEqual(self.counts(), [0, 0, 0])
+
     def test_expanded_add_menu_is_not_toggled(self):
         self.options = {'expanded': True}
         self.start()
@@ -189,22 +276,26 @@ class CoverPageTests(unittest.TestCase):
     def test_broken_preview_is_not_saved(self):
         self.options = {'brokenPreview': True}
         self.start()
-        with self.assertRaises(files.CoverReviewRequired):
+        with self.assertRaises(files.CoverReviewRequired) as caught:
             self.run_flow()
+        self.assertEqual((caught.exception.diagnostic.stage, caught.exception.diagnostic.reason),
+                         ('cover_preview', 'cover_image_loading'))
         self.assertEqual(self.counts(), [1, 0, 0])
 
     def test_disabled_save_does_not_click_cancel_or_save(self):
         self.options = {'disabledSave': True}
         self.start()
-        with self.assertRaises(files.CoverReviewRequired):
+        with self.assertRaises(files.CoverReviewRequired) as caught:
             self.run_flow()
+        self.assertEqual(caught.exception.diagnostic.reason, 'cover_save_not_ready')
         self.assertEqual(self.counts(), [1, 0, 0])
 
     def test_multiple_banner_candidates_are_not_guessed(self):
         self.options = {'duplicate': True}
         self.start()
-        with self.assertRaises(files.CoverReviewRequired):
+        with self.assertRaises(files.CoverReviewRequired) as caught:
             self.run_flow()
+        self.assertEqual(caught.exception.diagnostic.reason, 'cover_image_ambiguous')
         self.assertEqual(self.counts(), [1, 0, 0])
 
     def test_marked_cover_ignores_decorative_duplicate_and_hidden_save(self):
@@ -419,26 +510,97 @@ class CoverPageTests(unittest.TestCase):
     def test_pending_save_blocks_reupload_and_resave_after_restart(self):
         self.options = {'pending': True}
         self.start()
-        with self.assertRaises(files.CoverReviewRequired):
-            self.run_flow()
-        self.store = files.CoverStore(self.images, self.store.database)
-        with self.assertRaises(files.CoverReviewRequired):
-            self.run_flow()
+        for _ in range(2):
+            with self.assertRaises(files.CoverReviewRequired) as caught:
+                self.run_flow()
+            diagnostic = ApiDiagnostic.decode(error_diagnostic(caught.exception))
+            self.assertEqual((diagnostic.stage, diagnostic.reason), ('cover_save_wait', 'cover_save_visible'))
+            self.store = files.CoverStore(self.images, self.store.database)
         self.assertEqual(self.counts(), [1, 1, 0])
 
     def test_unpersisted_background_is_not_success(self):
         self.options = {'noPersistence': True}
         self.start()
-        with self.assertRaises(files.CoverReviewRequired):
+        with self.assertRaises(files.CoverReviewRequired) as caught:
             self.run_flow()
+        self.assertEqual((caught.exception.diagnostic.stage, caught.exception.diagnostic.reason),
+                         ('cover_verify', 'cover_image_missing'))
         self.assertEqual(self.counts(), [1, 1, 0])
         self.assertEqual(self.store.state(self.reservation)['status'], 'saving')
 
     def test_wrong_background_after_save_is_not_success(self):
         self.options = {'wrongImage': True}
         self.start()
-        with self.assertRaises(files.CoverReviewRequired):
+        with self.assertRaises(files.CoverReviewRequired) as caught:
             self.run_flow()
+        self.assertEqual((caught.exception.diagnostic.stage, caught.exception.diagnostic.reason),
+                         ('cover_verify', 'cover_signature_mismatch'))
+        self.assertEqual(self.counts(), [1, 1, 0])
+
+    def test_post_refresh_snapshot_failures_have_distinct_safe_reasons(self):
+        self.start()
+        source = 'data:image/png;base64,' + base64.b64encode(self.store.payload(self.reservation)['buffer']).decode()
+        expected = cover.cover_signature(self.store.payload(self.reservation)['buffer'])
+        image = '<img data-imgperflogname="profileCoverPhoto" width="600" height="200" src="' + source + '">'
+        cases = (
+            ('<section></section>', 'cover_main_missing'),
+            ('<main></main><main></main>', 'cover_main_ambiguous'),
+            ('<main></main>', 'cover_image_missing'),
+            ('<main>' + image.replace('<img', '<img style="display:none"') + '</main>', 'cover_image_hidden'),
+            ('<main>' + image.replace(source, 'data:image/png;base64,broken') + '</main>', 'cover_image_loading'),
+            ('<main>' + image.replace('width="600"', 'width="200"').replace('height="200"', 'height="70"') + '</main>', 'cover_image_geometry'),
+            ('<main style="margin-top:2000px">' + image + '</main>', 'cover_image_viewport'),
+            ('<main>' + image + image + '</main>', 'cover_image_ambiguous'),
+        )
+        for body, reason in cases:
+            with self.subTest(reason=reason):
+                self.page.set_content('<!doctype html><body>' + body + '</body>')
+                self.page.wait_for_function('Array.from(document.images).every(i=>i.complete)')
+                with patch.object(self.page, 'reload', return_value=MagicMock(status=200)), self.assertRaises(files.CoverReviewRequired) as caught:
+                    cover.verify_saved_cover(self.page, expected, self.original, timeout_ms=100)
+                diagnostic = ApiDiagnostic.decode(error_diagnostic(caught.exception))
+                # 歧义在刷新前就应停止，其他缺失/加载问题仍保留原刷新确认机会。
+                self.assertEqual(diagnostic.stage, 'cover_before_refresh' if reason == 'cover_image_ambiguous' else 'cover_verify')
+                self.assertEqual(diagnostic.reason, reason)
+
+    def test_refresh_timeout_http_failure_and_editor_reappearing_are_distinct(self):
+        self.start()
+        self.run_flow()
+        expected = self.store.state(self.reservation)['expected_signature']
+        for failure in (PlaywrightTimeout('fake-private-control-url'), MagicMock(status=503)):
+            with self.subTest(failure=type(failure).__name__):
+                options = {'side_effect': failure} if isinstance(failure, Exception) else {'return_value': failure}
+                with patch.object(self.page, 'reload', **options), self.assertRaises(files.CoverReviewRequired) as caught:
+                    cover.verify_saved_cover(self.page, expected, self.original, timeout_ms=100)
+                diagnostic = caught.exception.diagnostic
+                self.assertEqual(diagnostic.stage, 'cover_refresh')
+                self.assertEqual(diagnostic.reason, 'cover_control_timeout' if isinstance(failure, Exception) else 'http_error')
+                self.assertEqual(diagnostic.http_status, None if isinstance(failure, Exception) else 503)
+                self.assertNotIn('fake-private', error_diagnostic(caught.exception))
+        def editor_after_reload(**kwargs):
+            self.page.locator('body').evaluate('e=>e.insertAdjacentHTML("beforeend","<button>Save changes</button>")')
+            return MagicMock(status=200)
+        with patch.object(self.page, 'reload', side_effect=editor_after_reload), self.assertRaises(files.CoverReviewRequired) as caught:
+            cover.verify_saved_cover(self.page, expected, self.original, timeout_ms=100)
+        self.assertEqual((caught.exception.diagnostic.stage, caught.exception.diagnostic.reason),
+                         ('cover_refresh_wait', 'cover_save_visible'))
+        self.assertEqual(self.counts(), [1, 1, 0])
+
+    def test_invalid_signature_and_capture_errors_do_not_repeat_upload_or_save(self):
+        self.start()
+        self.run_flow()
+        expected = self.store.state(self.reservation)['expected_signature']
+        with self.assertRaises(files.CoverReviewRequired) as caught:
+            cover.verify_saved_cover(self.page, 'invalid-private-signature', self.original, timeout_ms=100)
+        self.assertEqual(caught.exception.diagnostic.reason, 'cover_signature_invalid')
+        with patch.object(cover, 'cover_signature', side_effect=ValueError('fake-private-image-data')), patch.object(self.page, 'reload', return_value=MagicMock(status=200)), self.assertRaises(files.CoverReviewRequired) as caught:
+            cover.verify_saved_cover(self.page, expected, self.original, timeout_ms=100)
+        self.assertEqual((caught.exception.diagnostic.stage, caught.exception.diagnostic.reason), ('cover_verify', 'cover_capture_invalid'))
+        for error, reason in ((PlaywrightTimeout('fake-private-url'), 'cover_capture_timeout'),
+                              (PlaywrightError('fake-private-url'), 'cover_capture_failed')):
+            with patch.object(self.page, 'screenshot', side_effect=error), self.assertRaises(files.CoverReviewRequired) as caught:
+                cover.verify_saved_cover(self.page, expected, self.original, timeout_ms=100)
+            self.assertEqual((caught.exception.diagnostic.stage, caught.exception.diagnostic.reason), ('cover_before_refresh', reason))
         self.assertEqual(self.counts(), [1, 1, 0])
 
     def test_saved_state_rerun_only_checks_without_uploading(self):
@@ -467,8 +629,10 @@ class CoverPageTests(unittest.TestCase):
                 raise files.CoverError('无法保存检查点')
             return checkpoint(reservation, status)
         with patch.object(self.store, 'checkpoint', side_effect=fail):
-            with self.assertRaises(files.CoverReviewRequired):
+            with self.assertRaises(files.CoverReviewRequired) as caught:
                 self.run_flow()
+        self.assertEqual((caught.exception.diagnostic.stage, caught.exception.diagnostic.reason),
+                         ('cover_checkpoint', 'cover_checkpoint_write'))
         self.assertEqual(self.counts(), [1, 1, 0])
         self.assertEqual(self.store.state(self.reservation)['status'], 'saving')
 
@@ -480,6 +644,17 @@ class CoverPageTests(unittest.TestCase):
 
 
 class CoverAdapterTests(unittest.TestCase):
+    def test_cover_cli_prints_fixed_phase_and_reason_for_review_and_file_failure(self):
+        for failure, code in ((cover._failure('保存结果未确认', 'cover_verify', 'cover_signature_mismatch'), 6),
+                              (files.CoverError('背景图文件无法读取'), 8)):
+            if code == 8:
+                failure.diagnostic = ApiDiagnostic('cover_file', 'cover_data_error')
+            output = io.StringIO()
+            with patch.object(cover, 'upload_cover_in_environment', side_effect=failure), patch('sys.stdout', output):
+                self.assertEqual(cover.main(['--environment-id', 'example-env']), code)
+            self.assertIn('阶段：', output.getvalue())
+            self.assertIn('原因：', output.getvalue())
+
     def test_busy_environment_does_not_allocate_or_open(self):
         with patch.object(cover, 'environment_lock', side_effect=EnvironmentInUse('占用')), patch.object(
                 cover, 'CoverStore') as store, patch.object(profiles.AdsPowerProfileClient, 'start_environment') as start:

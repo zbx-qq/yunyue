@@ -164,6 +164,12 @@ class WebmailPageTests(unittest.TestCase):
 
 
 class WebmailAdapterTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import nullcontext
+        slot = patch.object(profiles.AdsPowerProfileClient, 'api_slot', side_effect=nullcontext)
+        slot.start()
+        self.addCleanup(slot.stop)
+
     def test_invalid_credentials_never_open_environment(self):
         with patch.object(profiles.AdsPowerProfileClient, 'start_environment') as start:
             for config in ({}, {**CONFIG, 'remark': 'email|password'}, {**CONFIG, 'email_password': ''}):
@@ -205,9 +211,57 @@ class WebmailAdapterTests(unittest.TestCase):
     def test_busy_environment_is_not_opened(self):
         with patch.object(webmail, 'environment_lock', side_effect=EnvironmentInUse('occupied')), patch.object(
                 profiles.AdsPowerProfileClient, 'start_environment') as start:
-            with self.assertRaises(webmail.WebmailLoginError):
+            with self.assertRaises(webmail.WebmailEnvironmentBusy) as caught:
                 webmail.login_webmail_in_environment('example-env', CONFIG)
         start.assert_not_called()
+        from account_creation.batch import _safe_reason
+        self.assertEqual(_safe_reason(caught.exception), 'busy')
+
+    def test_control_connection_failures_have_fixed_diagnostics_before_any_business(self):
+        from account_creation.api_diagnostics import ApiDiagnostic, error_diagnostic
+        from account_creation.batch import _safe_reason
+        failures = (
+            (webmail.PlaywrightTimeout('Timeout <ws connected> ws://127.0.0.1:1234/fake-secret'), 'cdp_initialize_timeout'),
+            (webmail.PlaywrightTimeout('Timeout ws://127.0.0.1:1234/fake-secret'), 'cdp_connect_timeout'),
+            (webmail.PlaywrightError('fake-secret'), 'cdp_connection_failed'),
+        )
+        for error, reason in failures:
+            with self.subTest(reason=reason):
+                client, playwright = MagicMock(), MagicMock()
+                client.start_environment.return_value = 'ws://127.0.0.1:1234/fake-secret'
+                playwright.chromium.connect_over_cdp.side_effect = error
+                with patch.object(webmail, 'environment_lock'), patch.object(
+                        profiles, 'AdsPowerProfileClient', return_value=client), patch.object(
+                        webmail, 'sync_playwright') as factory, patch.object(
+                        webmail, 'allow_facebook_notifications') as permissions, patch.object(
+                        webmail, 'login_webmail_page') as login, patch.object(webmail, 'Workflow') as workflow:
+                    factory.return_value.__enter__.return_value = playwright
+                    with self.assertRaises(webmail.BrowserConnectionError) as caught:
+                        webmail.login_webmail_in_environment('example-env', CONFIG)
+                self.assertIsInstance(caught.exception, webmail.WebmailLoginError)
+                self.assertEqual(_safe_reason(caught.exception), 'browser_control')
+                self.assertEqual(ApiDiagnostic.decode(error_diagnostic(caught.exception)).reason, reason)
+                self.assertNotIn('fake-secret', str(caught.exception) + error_diagnostic(caught.exception))
+                login.assert_not_called()
+                permissions.assert_not_called()
+                workflow.assert_not_called()
+                playwright.chromium.connect_over_cdp.assert_called_once()
+                client.create_profile.assert_not_called()
+
+    def test_empty_browser_context_has_own_diagnostic_and_does_not_login(self):
+        from account_creation.api_diagnostics import error_diagnostic, ApiDiagnostic
+        client, playwright, browser = MagicMock(), MagicMock(), MagicMock()
+        browser.contexts = []
+        playwright.chromium.connect_over_cdp.return_value = browser
+        with patch.object(webmail, 'environment_lock'), patch.object(
+                profiles, 'AdsPowerProfileClient', return_value=client), patch.object(
+                webmail, 'sync_playwright') as factory, patch.object(webmail, 'login_webmail_page') as login:
+            factory.return_value.__enter__.return_value = playwright
+            with self.assertRaises(webmail.BrowserConnectionError) as caught:
+                webmail.login_webmail_in_environment('example-env', CONFIG)
+        self.assertEqual(ApiDiagnostic.decode(error_diagnostic(caught.exception)).reason, 'context_missing')
+        login.assert_not_called()
+        browser.close.assert_not_called()
 
     def test_cli_reports_result_without_credentials(self):
         output = io.StringIO()
@@ -229,7 +283,15 @@ class WebmailAdapterTests(unittest.TestCase):
         self.assertEqual(result, 'ws://127.0.0.1:1234/')
         self.assertFalse(session.trust_env)
         session.get.assert_called_once()
-        self.assertEqual(session.get.call_args.kwargs['params'], {'user_id': 'example-env', 'ip_tab': 1, 'headless': 0})
+        params = session.get.call_args.kwargs['params']
+        self.assertEqual({k: v for k, v in params.items() if k != 'launch_args'},
+                         {'user_id': 'example-env', 'ip_tab': 1, 'headless': 0})
+        import json
+        self.assertEqual(json.loads(params['launch_args']), ['--window-size=1920,1080'])
+        from urllib.parse import parse_qs, urlsplit
+        encoded = requests.Request('GET', 'http://localhost:50325/api/v1/browser/start', params=params).prepare()
+        query = parse_qs(urlsplit(encoded.url).query)
+        self.assertEqual(json.loads(query['launch_args'][0]), ['--window-size=1920,1080'])
         post.assert_not_called()
 
     def test_start_api_error_is_fixed_and_not_retried(self):

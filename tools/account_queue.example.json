@@ -1,0 +1,18 @@
+{
+  "google": {
+    "url": "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec",
+    "token": "YOUR_EXISTING_GOOGLE_API_KEY",
+    "spreadsheet_id": "YOUR_SPREADSHEET_ID",
+    "sheet": "Sheet1"
+  },
+  "database": "C:/Yunyue/data/account-queue.sqlite3",
+  "group_id": "0",
+  "poll_seconds": 60,
+  "adapter": "account_creation.queue_adapter:create_adapter",
+  "execution": {
+    "base_url": "http://local.adspower.net:50325",
+    "batch_database": "C:/Yunyue/app/work/account_creation/batch/tasks.sqlite3",
+    "avatar_directory": "C:/YourAvatarDirectory",
+    "background_directory": "C:/YourBackgroundDirectory"
+  }
+}

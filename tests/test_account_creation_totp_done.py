@@ -77,14 +77,25 @@ class TotpDonePageTests(unittest.TestCase):
         self.fixture(account=' other\u00a0Surname · Facebook ')
         self.assertEqual(self.click('OTHER Surname'), 'clicked')
 
+    def test_success_note_and_retained_old_panels_allow_only_active_done(self):
+        self.fixture(extra='''<p>We may turn off two-factor authentication if we think someone else turned it on.</p>
+            <div aria-hidden="true"><span>Example Surname • Facebook</span><h2>Instructions for setup</h2>
+              <input aria-label="Enter code" aria-invalid="true"><button>Next</button>
+              <button aria-label="Close" onclick="actions.after++">×</button><button>Done</button></div>
+            <button aria-label="Close" onclick="actions.after++">×</button>''')
+        self.assertEqual(self.click(), 'clicked')
+        self.assertEqual(self.page.evaluate('actions'), {'done': 1, 'outside': 0, 'after': 0})
+
     def test_requires_success_heading_and_description(self):
         self.fixture(title='Another window')
-        with self.assertRaises(done.TotpDoneReviewRequired):
+        with self.assertRaises(done.TotpDoneReviewRequired) as caught:
             self.click()
+        self.assertEqual(caught.exception.diagnostic.reason, 'modal_not_unique')
         self.fixture()
         self.page.locator('#completion p').evaluate('e=>e.textContent="Other description"')
-        with self.assertRaises(done.TotpDoneReviewRequired):
+        with self.assertRaises(done.TotpDoneReviewRequired) as caught:
             self.click()
+        self.assertEqual(caught.exception.diagnostic.reason, 'success_copy')
         self.assertEqual(self.page.evaluate('actions.done'), 0)
 
     def test_duplicate_modal_or_nonmodal_is_not_clicked(self):
@@ -106,8 +117,9 @@ class TotpDonePageTests(unittest.TestCase):
                 self.page.locator('#done').evaluate('e=>e.hidden=true')
             else:
                 self.page.locator('#done').evaluate('e=>e.setAttribute("aria-disabled","true")')
-            with self.assertRaises(done.TotpDoneReviewRequired):
+            with self.assertRaises(done.TotpDoneReviewRequired) as caught:
                 self.click()
+            self.assertEqual(caught.exception.diagnostic.reason, 'done_not_ready')
             self.assertEqual(self.page.evaluate('actions.done'), 0)
 
     def test_hidden_duplicate_is_ignored(self):
@@ -119,8 +131,9 @@ class TotpDonePageTests(unittest.TestCase):
         for extra in ('<label>Enter code<input maxlength="6"></label>', '<input type="password">',
                       '<input aria-invalid="true">', '<button>Next</button>', '<button>Copy key</button>'):
             self.fixture(extra=extra)
-            with self.assertRaises(done.TotpDoneReviewRequired):
+            with self.assertRaises(done.TotpDoneReviewRequired) as caught:
                 self.click()
+            self.assertEqual(caught.exception.diagnostic.reason, 'prior_controls')
             self.assertEqual(self.page.evaluate('actions.done'), 0)
 
     def test_delayed_completion_waits_without_touching_other_done(self):

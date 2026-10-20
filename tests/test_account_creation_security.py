@@ -38,10 +38,12 @@ class SecurityNavigationTests(unittest.TestCase):
             target = '_blank' if opts.get('popup') else '_self'
             duplicate = '<a href="https://accountscenter.facebook.com/">Accounts Center</a>' if opts.get('duplicate_center') else ''
             onclick = "record('center')"
+            label = (' aria-label="' + html.escape(opts['center_label'], quote=True) + '"'
+                     if opts.get('center_label') else '')
             if opts.get('delayed_popup'):
                 onclick += ";event.preventDefault();setTimeout(()=>window.open(this.href,'_blank'),75)"
             body = f'''<main><h1>Settings</h1>
-            <a role="link" href="{href}" target="{target}" onclick="{onclick}"><span>Accounts Center</span>
+            <a role="link"{label} href="{href}" target="{target}" onclick="{onclick}"><span>Accounts Center</span>
             <span>Password, security, personal details, connected experiences, ad preferences, verification</span></a>{duplicate}
             <a href="https://other.example.test/" style="display:none">Accounts Center</a></main>'''
         elif url.hostname == 'accountscenter.facebook.com' and url.path.rstrip('/') == '':
@@ -110,6 +112,37 @@ class SecurityNavigationTests(unittest.TestCase):
         self.assertEqual(self.events, ['center', 'security', 'twofactor'])
         self.assertTrue(result.get_by_role('heading', name='Choose an account').is_visible())
         self.assertFalse(result.is_closed())
+
+    def test_see_more_card_enters_center_in_same_page_or_popup(self):
+        for popup in (False, True):
+            with self.subTest(popup=popup):
+                self.events.clear()
+                self.page._yunyue_two_factor_entry_clicked = False
+                self.start(center_label='See more in Accounts Center', popup=popup)
+                result = self.click()
+                self.assertEqual(self.events, ['center', 'security', 'twofactor'])
+                self.assertEqual(result is self.page, not popup)
+
+    def test_see_more_card_does_not_allow_ambiguous_or_unknown_name_or_wrong_destination(self):
+        for options in (
+            {'duplicate_center': True},
+            {'center_label': 'See more in Accounts Center elsewhere'},
+            {'center_href': 'https://other.example.test/'},
+            {'center_href': 'https://accountscenter.facebook.com/other'},
+            {'center_href': 'http://accountscenter.facebook.com/'},
+        ):
+            with self.subTest(options=options):
+                self.start(**({'center_label': 'See more in Accounts Center'} | options))
+                with self.assertRaises(nav.TwoFactorNavigationReviewRequired):
+                    self.click()
+                self.assertEqual(self.events, [])
+
+    def test_hidden_old_card_does_not_block_new_card(self):
+        self.start(center_label='See more in Accounts Center')
+        self.page.locator('main').evaluate('''e=>e.insertAdjacentHTML('beforeend',
+            '<div aria-hidden="true"><a href="https://other.example.test/">Accounts Center</a></div>')''')
+        self.click()
+        self.assertEqual(self.events, ['center', 'security', 'twofactor'])
 
     def test_popup_page_is_used_and_original_page_kept(self):
         self.start(popup=True)

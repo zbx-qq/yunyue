@@ -342,9 +342,13 @@ class ProfileHomeFlowTests(unittest.TestCase):
         # 此组装配测试全部使用MagicMock页面；入口mock返回即表示账号弹窗就绪。
         # 异步渲染和真实DOM核对由test_account_creation_workflow中的离线浏览器覆盖。
         stage_patcher = patch.object(workflow, 'center_stage',
-                                     side_effect=lambda page, name: 'password' if 'account' in events else 'account')
+                                     side_effect=lambda page, name, **kwargs: 'success' if 'next' in events else
+                                     ('password' if 'account' in events else 'account'))
         stage_patcher.start()
         self.addCleanup(stage_patcher.stop)
+        success_patcher = patch.object(workflow, 'confirm_totp_success')
+        success_patcher.start()
+        self.addCleanup(success_patcher.stop)
         remember_patcher = patch.object(workflow, 'accept_remember_password', return_value='absent')
         remember_patcher.start()
         self.addCleanup(remember_patcher.stop)

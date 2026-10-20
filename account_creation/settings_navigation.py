@@ -6,6 +6,8 @@ from urllib.parse import urljoin, urlsplit
 from playwright.sync_api import Error as PlaywrightError, expect
 
 from account_creation.profile_home import _facebook_page
+from account_creation.two_factor_dom import active_elements
+from account_creation.page_scroll import find_with_top_retry
 
 
 class SettingsNavigationReviewRequired(RuntimeError):
@@ -14,6 +16,12 @@ class SettingsNavigationReviewRequired(RuntimeError):
 
 def _settings_url(url):
     return _facebook_page(url) and urlsplit(url).path.rstrip('/') == '/settings'
+
+
+def _accounts_center_links(scope):
+    """新卡片以aria-label命名，旧卡片名称包含下方说明；统一保留唯一性核对。"""
+    return active_elements(scope.get_by_role('link', name=re.compile(
+        r'^(?:Accounts Center(?:\s|$)|See more in Accounts Center$)')))
 
 
 def _guard(page):
@@ -48,7 +56,7 @@ def _sidebar_settings_ready(page, main):
     title = sidebar.get_by_role('heading', name='Settings & privacy', exact=True, level=1).filter(visible=True)
     find = main.get_by_role('heading', name='Find the setting you need', exact=True).filter(visible=True)
     search = main.get_by_role('textbox', name='Settings search input box', exact=True).filter(visible=True)
-    center = sidebar.get_by_role('link', name=re.compile(r'^Accounts Center(?:\s|$)')).filter(visible=True)
+    center = _accounts_center_links(sidebar)
     if title.count() != 1 or find.count() != 1 or search.count() != 1 or center.count() != 1:
         return False
     try:
@@ -63,7 +71,11 @@ def _sidebar_settings_ready(page, main):
 def _confirm_settings_account(page, full_name, *, timeout_ms=30000):
     """续跑设置页时只读本人菜单，不点击/me/或重新打开主页。"""
     _confirm_settings(page, timeout_ms)
-    avatar = page.get_by_role('button', name='Your profile', exact=True).filter(visible=True)
+    avatar = active_elements(page.get_by_role('button', name='Your profile', exact=True))
+    try:
+        find_with_top_retry(page, avatar, timeout_ms=timeout_ms)
+    except ValueError:
+        raise SettingsNavigationReviewRequired('设置页回顶查找条件不符，未继续导航') from None
     expect(avatar).to_have_count(1, timeout=timeout_ms)
     expanded = avatar.get_attribute('aria-expanded')
     if expanded not in {'true', 'false'}:
@@ -89,7 +101,8 @@ def open_settings_page(page, *, timeout_ms=30000):
         if _settings_url(page.url):
             _confirm_settings(page, timeout_ms)
             return 'opened'
-        avatar = page.get_by_role('button', name='Your profile', exact=True).filter(visible=True)
+        avatar = active_elements(page.get_by_role('button', name='Your profile', exact=True))
+        find_with_top_retry(page, avatar, timeout_ms=timeout_ms)
         expect(avatar).to_have_count(1, timeout=timeout_ms)
         expanded = avatar.get_attribute('aria-expanded')
         if expanded not in {'true', 'false'}:
@@ -98,11 +111,13 @@ def open_settings_page(page, *, timeout_ms=30000):
         if expanded == 'false':
             avatar.click(timeout=timeout_ms)
         expect(avatar).to_have_attribute('aria-expanded', 'true', timeout=timeout_ms)
-        privacy = page.get_by_role('button', name='Settings & privacy', exact=True).filter(visible=True)
+        privacy = active_elements(page.get_by_role('button', name='Settings & privacy', exact=True))
+        find_with_top_retry(page, privacy, timeout_ms=timeout_ms)
         expect(privacy).to_have_count(1, timeout=timeout_ms)
         _guard(page)
         privacy.click(timeout=timeout_ms)
-        settings = page.get_by_role('menuitem', name='Settings', exact=True).filter(visible=True)
+        settings = active_elements(page.get_by_role('menuitem', name='Settings', exact=True))
+        find_with_top_retry(page, settings, timeout_ms=timeout_ms)
         expect(settings).to_have_count(1, timeout=timeout_ms)
         href = settings.get_attribute('href')
         if (not href or not _settings_url(urljoin(page.url, href))

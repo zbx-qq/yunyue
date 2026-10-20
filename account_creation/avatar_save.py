@@ -8,6 +8,7 @@ from account_creation.avatar_files import AvatarError, AvatarReviewRequired
 from account_creation.avatar_photo import verify_full_profile_picture
 from account_creation.avatar_verification import image_signature, parse_signature, photo_matches_signature, signatures_match
 from account_creation.profile_home import _facebook_page
+from account_creation.page_scroll import keep_profile_at_top
 
 
 DIALOG_NAME = 'Choose profile picture'
@@ -100,6 +101,7 @@ def _wait_matching_avatar(page, expected, original_url, timeout_ms):
     return False
 
 
+@keep_profile_at_top(AvatarReviewRequired)
 def verify_saved_avatar(page, expected, original_url, *, timeout_ms=30000):
     """只读核查及刷新；不点击 Save，也不凭 URL 或弹窗关闭宣称成功。"""
     parse_signature(expected)
@@ -117,6 +119,7 @@ def verify_saved_avatar(page, expected, original_url, *, timeout_ms=30000):
             raise AvatarReviewRequired('大图核对后未能返回本人主页，请人工核查')
 
 
+@keep_profile_at_top(AvatarReviewRequired)
 def save_preview_and_verify(page, reservation, store, original_url, *, timeout_ms=30000, verify_source=False):
     """返回 saved 或明确的 failed；保存请求含糊时只核查，不重复点击。"""
     expected = preview_signature(page, timeout_ms)

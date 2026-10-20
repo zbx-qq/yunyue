@@ -1,0 +1,31 @@
+{
+  "database": "C:/Yunyue/data/dingtalk-notifications.sqlite3",
+  "poll_seconds": 10,
+  "include_existing": false,
+  "dingtalk": {
+    "webhook": "https://oapi.dingtalk.com/robot/send?access_token=REPLACE_WITH_ROBOT_TOKEN",
+    "secret": "SECREPLACE_WITH_SIGNING_SECRET"
+  },
+  "sources": [
+    {
+      "id": "local-account",
+      "kind": "account",
+      "database": "C:/Yunyue/data/account-queue.sqlite3"
+    },
+    {
+      "id": "server-invitation",
+      "kind": "invitation",
+      "database": "C:/Yunyue/data/messages.sqlite3"
+    },
+    {
+      "id": "local-binding",
+      "kind": "binding",
+      "database": "C:/Yunyue/app/work/billing_binding/tasks.sqlite3"
+    },
+    {
+      "id": "local-card-check",
+      "kind": "card_check",
+      "database": "C:/Yunyue/app/work/billing_card_check/tasks.sqlite3"
+    }
+  ]
+}

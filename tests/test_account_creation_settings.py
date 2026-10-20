@@ -14,6 +14,10 @@ SIDEBAR_SETTINGS = '''<div role="navigation" aria-label="Navigation within setti
   <input aria-label="Settings search input box"><h2>Looking for something else?</h2>
 </main>'''
 
+NEW_CARD_SETTINGS = SIDEBAR_SETTINGS.replace(
+    '<a href="https://accountscenter.facebook.com/?entry_point=app_settings">',
+    '<a aria-label="See more in Accounts Center" href="https://accountscenter.facebook.com/?entry_point=app_settings">')
+
 
 class SettingsPageTests(unittest.TestCase):
     @classmethod
@@ -66,6 +70,33 @@ class SettingsPageTests(unittest.TestCase):
         self.assertEqual(self.open(), 'opened')
         self.assertEqual(self.page.evaluate('clicks'), [1, 1, 1])
         self.assertFalse(self.page.is_closed())
+
+    def test_missing_navigation_buttons_retry_after_one_scroll_without_reclicking(self):
+        for selector in ('[aria-label="Your profile"]', '#privacy', '#submenu a'):
+            with self.subTest(selector=selector):
+                self.page.goto('https://www.facebook.com/example.person')
+                self.fixture()
+                self.page.evaluate('''selector=>{
+                    const missing=document.querySelector(selector);missing.hidden=true;
+                    window.topRetries=0;const original=window.scrollTo.bind(window);
+                    window.scrollTo=(...args)=>{topRetries++;original(...args);missing.hidden=false;};
+                }''', selector)
+                self.assertEqual(nav.open_settings_page(self.page, timeout_ms=500), 'opened')
+                self.assertEqual(self.page.evaluate('[topRetries,...clicks]'), [1, 1, 1, 1])
+
+    def test_existing_navigation_buttons_do_not_reset_scroll(self):
+        self.fixture()
+        self.page.evaluate('() => {window.topRetries=0;window.scrollTo=()=>topRetries++;}')
+        self.assertEqual(self.open(), 'opened')
+        self.assertEqual(self.page.evaluate('topRetries'), 0)
+
+    def test_still_missing_privacy_button_stops_after_one_scroll_and_no_reclick(self):
+        self.fixture()
+        self.page.locator('#privacy').evaluate('e=>e.hidden=true')
+        self.page.evaluate('() => {window.topRetries=0;window.scrollTo=()=>topRetries++;}')
+        with self.assertRaises(nav.SettingsNavigationReviewRequired):
+            self.open()
+        self.assertEqual(self.page.evaluate('[topRetries,...clicks]'), [1, 1, 0, 0])
 
     def test_already_expanded_menu_skips_avatar(self):
         self.fixture(expanded=True)
@@ -154,6 +185,31 @@ class SettingsPageTests(unittest.TestCase):
         self.assertEqual(self.open(), 'opened')
         self.assertEqual(self.page.get_by_role('main').get_by_role('heading', name='Settings & privacy').count(), 0)
 
+    def test_sidebar_card_with_see_more_accessible_name_confirms_settings(self):
+        self.page.goto('https://www.facebook.com/settings')
+        self.page.set_content(NEW_CARD_SETTINGS)
+        self.assertEqual(self.page.get_by_role('link', name='Accounts Center', exact=True).count(), 0)
+        self.assertEqual(self.open(), 'opened')
+
+    def test_new_card_still_requires_exact_name_safe_url_and_unique_active_entry(self):
+        self.page.goto('https://www.facebook.com/settings')
+        for html in (
+            NEW_CARD_SETTINGS.replace('See more in Accounts Center', 'See more in Accounts Center elsewhere'),
+            NEW_CARD_SETTINGS.replace('https://accountscenter.facebook.com/', 'https://other.example.test/'),
+            NEW_CARD_SETTINGS.replace('https://accountscenter.facebook.com/', 'https://accountscenter.facebook.com/other'),
+            NEW_CARD_SETTINGS.replace('</a>', '</a><a href="https://accountscenter.facebook.com/">Accounts Center</a>'),
+            NEW_CARD_SETTINGS.replace('<a aria-label=', '<a aria-hidden="true" aria-label='),
+        ):
+            with self.subTest(html=html):
+                self.page.set_content(html)
+                with self.assertRaises(nav.SettingsNavigationReviewRequired):
+                    self.open()
+
+    def test_hidden_legacy_card_is_not_treated_as_second_active_entry(self):
+        self.page.goto('https://www.facebook.com/settings')
+        self.page.set_content(NEW_CARD_SETTINGS.replace('</a>', '</a><div aria-hidden="true"><a href="https://other.example.test/">Accounts Center</a></div>'))
+        self.assertEqual(self.open(), 'opened')
+
     def test_menu_navigation_can_land_on_sidebar_layout(self):
         self.fixture()
         self.page.locator('#submenu a').evaluate('''(a, html)=>a.addEventListener('click',()=>{
@@ -202,6 +258,13 @@ class SettingsPageTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('[menuClicks,meClicks]'), [2, 0])
         self.assertTrue(nav._settings_url(self.page.url))
         self.assertEqual(self.page.get_by_role('button', name='Your profile').get_attribute('aria-expanded'), 'false')
+
+    def test_resume_new_card_still_verifies_current_account(self):
+        self.account_fixture()
+        self.page.locator('a[href^="https://accountscenter.facebook.com/"]').evaluate(
+            "e=>e.setAttribute('aria-label','See more in Accounts Center')")
+        nav._confirm_settings_account(self.page, 'Example Surname', timeout_ms=250)
+        self.assertEqual(self.page.evaluate('[menuClicks,meClicks]'), [2, 0])
 
     def test_expanded_resume_menu_only_closes_after_verification(self):
         self.account_fixture(expanded=True)

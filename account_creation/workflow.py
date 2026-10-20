@@ -10,7 +10,8 @@ from account_creation.profile_home import _facebook_page, profile_is_confirmed
 from account_creation.avatar_save import avatar_dialog
 from account_creation.cover_files import CoverReviewRequired
 from account_creation.profile_remark import AdsPowerRemarkClient, ProfileRemarkReviewRequired
-from account_creation.registration import RegistrationError, RegistrationReviewRequired
+from account_creation.api_diagnostics import at_stage, attach_diagnostic
+from account_creation.registration import RegistrationError, RegistrationReviewRequired, normalize_current_profile_name
 from account_creation.security_navigation import _center_url
 from account_creation.security_navigation import _authentication_app_controls
 from account_creation.security_navigation import (AuthenticationMethodReviewRequired,
@@ -23,6 +24,7 @@ from account_creation.workflow_state import STEPS, WorkflowState, digest
 from account_creation.two_factor_dom import active_elements
 from account_creation.return_home import ReturnHomeReviewRequired
 from account_creation.remember_password import accept_remember_password
+from account_creation.totp_reauth import TITLE as REAUTH_TITLE, TotpReauthReviewRequired, confirm_totp_reauth
 from shared.browser_control import bounded_browser_call
 
 
@@ -35,15 +37,16 @@ class CenterContentPending(RegistrationReviewRequired):
     """唯一模态窗口存在，但还没有可识别的阶段内容；只允许限时只读等待。"""
 
 
-def center_stage(page, name):
+def center_stage(page, name, *, after_next=False):
     """只分类已知模态窗口，拒绝多个弹窗及其他账号；不点击/读取密钥。"""
     if not _center_url(page.url):
         return None
-    dialogs = page.get_by_role('dialog').filter(visible=True)
+    dialogs = active_elements(page.get_by_role('dialog', include_hidden=True))
     if dialogs.count() == 0:
         return 'center'
     if dialogs.count() != 1 or dialogs.get_attribute('aria-modal') != 'true':
-        raise RegistrationReviewRequired('账号中心弹窗不唯一，不能恢复')
+        raise attach_diagnostic(RegistrationReviewRequired('账号中心弹窗不唯一，不能恢复'),
+                                'totp_stage', 'modal_not_unique')
     checks = {
         'success': dialogs.get_by_role('heading', name='Two-factor authentication is on', exact=True),
         'code': dialogs.get_by_role('heading', name='Get your code from your authentication app', exact=True),
@@ -54,8 +57,14 @@ def center_stage(page, name):
     }
     matches = [k for k, v in checks.items() if active_elements(v).count() == 1]
     if len(matches) != 1:
-        raise CenterContentPending('当前2FA弹窗结构未能确认，请提供完整弹窗；未重复绑定')
+        raise attach_diagnostic(CenterContentPending('当前2FA弹窗结构未能确认，请提供完整弹窗；未重复绑定'),
+                                'totp_stage', 'phase_not_ready')
     stage = matches[0]
+    # 同名密码弹窗也会在首次选择账号后出现；标题不能证明Next已经提交。
+    # 阶段由本任务已落盘的Next记录区分，不能把早期密码误归额外复核。
+    if (stage == 'password' and after_next
+            and active_elements(dialogs.get_by_role('heading', name=REAUTH_TITLE, exact=True)).count() == 1):
+        return 'reauth'
     if stage == 'account':
         rows = dialogs.get_by_role('button').filter(visible=True).filter(
             has=active_elements(page.get_by_text(_name_pattern(name)))).filter(
@@ -67,19 +76,27 @@ def center_stage(page, name):
             raise RegistrationReviewRequired('双重验证账号弹窗中的当前姓名或Facebook平台未能唯一核对，未恢复')
     identities = active_elements(dialogs.get_by_text(re.compile(r'^.+\s*[•·]\s*(?:Facebook|Instagram)\s*$', re.I)))
     if stage in ('success', 'code', 'setup') or (stage != 'account' and identities.count()):
-        if identities.count() != 1 or active_elements(dialogs.get_by_text(_name_pattern(name, True))).count() != 1:
-            raise RegistrationReviewRequired('2FA弹窗账号与配置不一致，未恢复')
+        count = identities.count()
+        matching = active_elements(dialogs.get_by_text(_name_pattern(name, True))).count()
+        # React切换可能先出现标题，再出现账号，或短暂保留同账号的双份节点。
+        # 这些状态只允许限时等待；完整核对前不确认成功/点击，异账号仍立即停止。
+        if count == 0 or count > 1 and matching == count:
+            raise attach_diagnostic(CenterContentPending('2FA账号标识尚未唯一就绪，未确认成功或重复提交'),
+                                    'totp_stage', 'account_not_ready')
+        if count != 1 or matching != 1:
+            raise attach_diagnostic(RegistrationReviewRequired('2FA弹窗账号与配置不一致，未恢复'),
+                                    'totp_stage', 'account_mismatch')
     return stage
 
 
-def recover_page(context, name, *, need_center=False, pending_entry=False):
+def recover_page(context, name, *, need_center=False, pending_entry=False, returning_home=False, pending_next=False):
     """仅使用指定环境内唯一的已知页面；不会选其他环境或猜多个标签页。"""
     centers, facebook = [], []
     for page in context.pages:
         if page.is_closed():
             continue
         if _center_url(page.url):
-            pending_route = pending_entry and urlsplit(page.url).path.rstrip('/') in {
+            pending_route = (pending_entry or pending_next) and urlsplit(page.url).path.rstrip('/') in {
                 '', '/password_and_security', '/password_and_security/two_factor'}
             try:
                 stage = center_stage(page, name)
@@ -87,7 +104,10 @@ def recover_page(context, name, *, need_center=False, pending_entry=False):
                 if not pending_route:
                     raise
                 stage = 'center'
-            if stage != 'center' or pending_route:
+            except (PlaywrightError, AssertionError):
+                raise attach_diagnostic(RegistrationReviewRequired('2FA页面控制读取未能确认，未恢复或重复提交'),
+                                        'totp_stage', 'page_changed') from None
+            if stage != 'center' or pending_route or returning_home:
                 centers.append(page)
         elif _facebook_page(page.url) and urlsplit(page.url).path.rstrip('/') not in {
                 '/chinabusinesses/userprofile', '/login', '/login.php'}:
@@ -119,10 +139,14 @@ def confirm_profile(page, name, operations):
 
 class Workflow:
     def __init__(self, environment_id, registration, data, avatar_store, cover_store, operations,
-                 *, base_url, api_key, state=None):
+                 *, base_url, api_key, state=None, current_profile_name=None):
         self.environment_id, self.registration, self.data = environment_id, registration, data
         self.avatar_store, self.cover_store, self.op = avatar_store, cover_store, operations
         self.name = f'{data.first_name} {data.last_name}'
+        if current_profile_name is not None:
+            self.name = normalize_current_profile_name(current_profile_name)
+            if registration.record['status'] not in {'submitting', 'submitted_needs_review', 'profile_home_opened'}:
+                raise RegistrationReviewRequired('当前页面姓名参数仅用于已有注册提交记录的续跑，未开始新注册')
         self.state = state if state is not None else WorkflowState(environment_id, registration.record['identity'])
         self.api_options = {'base_url': base_url, 'api_key': api_key}
         self.key = None
@@ -171,7 +195,9 @@ class Workflow:
         self.images_prepared = True
 
     def _recover_registration(self, context):
-        page = recover_page(context, self.name, pending_entry=self.state.status('entry') == 'attempting')
+        page = recover_page(context, self.name, pending_entry=self.state.status('entry') == 'attempting',
+                            returning_home=self.state.status('done') == 'done' and self.state.status('home') != 'done',
+                            pending_next=self.state.status('next') == 'attempting')
         if _facebook_page(page.url):
             self._remember_password(page)
         if _center_url(page.url):
@@ -208,18 +234,22 @@ class Workflow:
     def _saved_key(self):
         expected = self.state.record['meta'].get('key_digest')
         if not expected:
-            raise RegistrationReviewRequired('缺少设置密钥核查摘要，不生成验证码')
-        remark = AdsPowerRemarkClient(**self.api_options).get_remark(self.environment_id)
+            raise attach_diagnostic(RegistrationReviewRequired('缺少设置密钥核查摘要，不生成验证码'),
+                                    'remark_restore', 'checkpoint_missing')
+        remark = at_stage('remark_restore', lambda: AdsPowerRemarkClient(**self.api_options).get_remark(self.environment_id))
         parts = remark.rstrip('|').rsplit('|', 1)
         try:
             key = TotpSetupKey(parts[-1])
         except TotpKeyReviewRequired:
-            raise RegistrationReviewRequired('备注末尾没有可核对的设置密钥，未生成验证码') from None
+            raise attach_diagnostic(RegistrationReviewRequired('备注末尾没有可核对的设置密钥，未生成验证码'),
+                                    'remark_restore', 'key_missing') from None
         if not hmac.compare_digest(digest(key.reveal()), expected):
-            raise RegistrationReviewRequired('备注设置密钥与本任务不一致，未生成验证码')
+            raise attach_diagnostic(RegistrationReviewRequired('备注设置密钥与本任务不一致，未生成验证码'),
+                                    'remark_restore', 'key_mismatch')
         expected_remark = self.state.record['meta'].get('remark_digest')
         if self.state.status('remark') == 'attempting' and (not expected_remark or digest(remark) != expected_remark):
-            raise RegistrationReviewRequired('先前备注写入结果仍未核对，未重发写入')
+            raise attach_diagnostic(RegistrationReviewRequired('先前备注写入结果仍未核对，未重发写入'),
+                                    'remark_restore', 'content_mismatch')
         return key
 
     def _remark(self):
@@ -240,21 +270,36 @@ class Workflow:
 
     def _wait_stage(self, page, choices, timeout_ms=30000, *, wait_content=False):
         deadline = time.monotonic() + timeout_ms / 1000
+        last_pending = None
         while time.monotonic() < deadline:
             try:
-                stage = center_stage(page, self.name)
-            except CenterContentPending:
+                stage = center_stage(page, self.name, after_next=self.state.status('next') is not None)
+                last_pending = None
+            except CenterContentPending as exc:
                 if not wait_content:
                     raise
+                last_pending = getattr(exc, 'diagnostic', None)
                 stage = None
+            except (PlaywrightError, AssertionError):
+                raise attach_diagnostic(RegistrationReviewRequired('2FA页面控制读取未能确认，未重复提交'),
+                                        'totp_stage', 'page_changed') from None
             if stage in choices:
                 return stage
             page.wait_for_timeout(100)
-        raise RegistrationReviewRequired('先前操作结果未能核查，请保留当前弹窗；不会重复提交')
+        error = RegistrationReviewRequired('先前操作结果未能核查，请保留当前弹窗；不会重复提交')
+        if last_pending is not None:
+            error.diagnostic = last_pending
+        else:
+            attach_diagnostic(error, 'totp_stage', 'stage_timeout')
+        raise error
 
     def _reconcile_center(self, page):
         """后续页面能证明先前操作完成；不能反向推断或重复不明的 Continue/Next。"""
-        stage = center_stage(page, self.name)
+        stage = (self._wait_stage(page, {'success', 'code', 'reauth'}, wait_content=True)
+                 if self.state.status('next') == 'attempting' else
+                 center_stage(page, self.name, after_next=self.state.status('next') is not None))
+        if stage == 'reauth' and self.state.status('next') != 'attempting':
+            raise TotpReauthReviewRequired('缺少本任务Next在途记录，未提交额外密码复核')
         order = {'account': 'entry', 'password': 'account', 'method': 'password',
                  'setup': 'method', 'code': 'code', 'success': 'next'}
         if stage not in order:
@@ -283,6 +328,55 @@ class Workflow:
             self.state.mark(step)
         if stage == 'success':
             setattr(page, '_yunyue_totp_next_clicked', True)
+            if self.state.optional_status('totp_reauth') == 'attempting':
+                self.state.mark_optional('totp_reauth', 'done')
+        return stage
+
+    def _code_rejection_confirmed(self, page):
+        entry = _code_dialog(page, self.name, 30000)
+        modal = _code_modal(page)
+        error = active_elements(modal.get_by_text("This code isn't right. Please try again.", exact=True))
+        button = active_elements(modal.get_by_role('button', name='Next', exact=True))
+        return (error.count() == 1 and entry.get_attribute('aria-invalid') == 'true'
+                and entry.get_attribute('aria-busy') != 'true'
+                and button.count() == 1 and button.is_enabled())
+
+    def _wait_next(self, page, *, allow_code=False):
+        submitted_reauth = False
+        stage = self._wait_stage(page, {'success', 'reauth'} | ({'code'} if allow_code else set()),
+                                 wait_content=True)
+        if stage == 'reauth':
+            if (self.state.status('next') != 'attempting' or self.state.status('remark') != 'done'
+                    or self.state.status('code') != 'done'):
+                raise TotpReauthReviewRequired('额外密码复核缺少本任务提交证据，未继续')
+            self.key = self._saved_key()
+            if self.state.optional_status('totp_reauth') is not None:
+                raise TotpReauthReviewRequired('额外密码Continue已尝试，未重复提交，请核查保留弹窗')
+            confirm_totp_reauth(page, self.name, self.data.password,
+                before_action=lambda: self.state.mark_optional('totp_reauth', 'attempting'))
+            submitted_reauth = True
+            try:
+                stage = self._wait_stage(page, {'success', 'code'}, wait_content=True)
+            except RegistrationReviewRequired:
+                raise TotpReauthReviewRequired('额外密码提交后尚未确认2FA成功，未重发Continue或Next') from None
+        if stage == 'success':
+            # 此处前序已由有序检查点及本次备注核查确认；首次成功无需额外API回读。
+            confirm_totp_success(page, self.name)
+            if self.state.status('next') == 'attempting':
+                self.state.mark('next')
+            elif self.state.status('next') != 'done':
+                raise TotpNextReviewRequired('成功页缺少本任务Next提交记录，未继续')
+            setattr(page, '_yunyue_totp_next_clicked', True)
+            if self.state.optional_status('totp_reauth') == 'attempting':
+                self.state.mark_optional('totp_reauth', 'done')
+        elif self.state.optional_status('totp_reauth') is not None:
+            # 明确的当前验证码拒绝只允许下一次手动调用续跑新码；
+            # 不把密码窗消失当成功，不重复Continue，也不在本次调用自动重试Next。
+            if stage == 'code' and self._code_rejection_confirmed(page):
+                if not allow_code or submitted_reauth:
+                    raise TotpNextReviewRequired('密码复核后验证码被明确拒绝；下次手动续跑可生成新码，本次未重发Next')
+            else:
+                raise TotpReauthReviewRequired('额外密码提交结果仍待核查，未重发Continue或Next')
         return stage
 
     def run(self, context, *, login, target_business=None):
@@ -377,14 +471,9 @@ class Workflow:
         if self.state.status('next') != 'done':
             if self.state.status('next') == 'attempting':
                 # 页面未给出明确拒绝就不能假定请求失败；不再次 Next。
-                stage = self._wait_stage(page, {'success', 'code'})
-                if stage == 'success':
-                    self._reconcile_center(page)
-                else:
-                    _code_dialog(page, self.name, 30000)
-                    modal = _code_modal(page)
-                    error = active_elements(modal.get_by_text("This code isn't right. Please try again.", exact=True))
-                    if error.count() != 1:
+                stage = self._wait_next(page, allow_code=True)
+                if stage != 'success':
+                    if not self._code_rejection_confirmed(page):
                         raise RegistrationReviewRequired('验证码提交结果仍不明确，未重发 Next，请提供当前弹窗')
                     setattr(page, '_yunyue_totp_next_attempted', False)
             if self.state.status('next') != 'done':
@@ -404,10 +493,7 @@ class Workflow:
                 result = self.op.click_totp_code_next(page, self.name, self.key, before_action=self._before('next'))
                 if result != 'clicked':
                     raise TotpDoneReviewRequired('验证码Next未确认，未继续Done')
-                # 首次运行由Done函数核对完整成功窗口；恢复时也先核查成功再继续。
-                if not fresh:
-                    self._wait_stage(page, {'success'})
-                    self._reconcile_center(page)
+                self._wait_next(page)
         if self.state.status('done') != 'done':
             def before_done():
                 # 该回调只在完整成功弹窗核对后运行。
@@ -470,4 +556,5 @@ class Workflow:
             self.environment_id, status, 'opened', 'submitted_needs_review', 'opened',
             'saved', 'saved', 'opened', 'clicked', 'clicked',
             'not_required' if self.state.status('password') == 'skipped' else 'clicked', 'clicked',
-            'read', self.key, 'verified', 'filled', 'clicked', 'clicked', 'opened')
+            'read', self.key, 'verified', 'filled', 'clicked', 'clicked', 'opened',
+            completed_on=self.state.record.get('completed_on'))

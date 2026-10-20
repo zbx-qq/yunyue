@@ -2,6 +2,7 @@ import unittest
 import copy
 import io
 from unittest.mock import MagicMock, patch
+from contextlib import nullcontext
 
 import requests
 
@@ -15,6 +16,9 @@ from account_creation.profiles import (
 
 class ProfileCreationTests(unittest.TestCase):
     def setUp(self):
+        slot = patch.object(AdsPowerProfileClient, 'api_slot', side_effect=nullcontext)
+        slot.start()
+        self.addCleanup(slot.stop)
         self.spec = ProfileSpec(
             proxy=Socks5Proxy("192.0.2.10", 1080, "fake-user", "fake-proxy-password"),
             remark="example@example.test|fake-mail-password", group_id="12",
@@ -44,6 +48,7 @@ class ProfileCreationTests(unittest.TestCase):
             "proxy_port": "1080", "proxy_user": "fake-user", "proxy_password": "fake-proxy-password",
         })
         self.assertEqual(payload["fingerprint_config"]["browser_kernel_config"]["type"], "chrome")
+        self.assertEqual(payload["fingerprint_config"]["screen_resolution"], "1920_1080")
         self.assertNotIn("user_id", payload)
         self.assertNotIn("cookie", payload)
 
@@ -135,6 +140,9 @@ class ProfileCreationTests(unittest.TestCase):
 
 class ProfileConfigTests(unittest.TestCase):
     def setUp(self):
+        slot = patch.object(AdsPowerProfileClient, 'api_slot', side_effect=nullcontext)
+        slot.start()
+        self.addCleanup(slot.stop)
         self.config = {
             "name": "test-environment", "group_id": "12",
             "remark": "example@example.test|fake-mail-password",

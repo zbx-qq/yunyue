@@ -1,5 +1,6 @@
 """AdsPower V1 环境创建与独立 SOCKS5 检测；不打开或修改现有环境。"""
 import os
+import json
 import ipaddress
 import time
 from collections.abc import Mapping
@@ -7,6 +8,8 @@ from dataclasses import dataclass, field
 from urllib.parse import quote, urlsplit
 
 import requests
+
+from account_creation.api_rate_limit import ApiRateLimitError, api_slot
 
 
 DEFAULT_BASE_URL = "http://local.adspower.net:50325"
@@ -83,11 +86,16 @@ class Socks5Proxy:
         }
 
 
+PROFILE_SCREEN_RESOLUTION = "1920_1080"
+STARTUP_LAUNCH_ARGS = ("--window-size=1920,1080",)
+
+
 def _fingerprint_defaults():
     return {
         "automatic_timezone": "1", "language_switch": "1", "webrtc": "disabled",
         "browser_kernel_config": {"type": "chrome", "version": "ua_auto"},
         "random_ua": {"ua_browser": ["chrome"], "ua_system_version": ["Windows 10"]},
+        "screen_resolution": PROFILE_SCREEN_RESOLUTION,
     }
 
 
@@ -269,16 +277,25 @@ class AdsPowerProfileClient:
         self.base_url = base_url
         self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
+    def api_slot(self):
+        return api_slot(self.base_url)
+
     def create_profile(self, spec):
         """单次 POST。返回新 ID；含糊结果交由调用方核查，不自动切换 API 版本。"""
         if not isinstance(spec, ProfileSpec):
             raise ProfileValidationError("创建环境须提供 ProfileSpec")
         payload = spec.to_payload()
         try:
-            response = requests.post(
-                self.base_url + CREATE_PATH, json=payload,
-                headers=self._headers, timeout=(10, 60), allow_redirects=False,
-            )
+            with self.api_slot():
+                response = requests.post(
+                    self.base_url + CREATE_PATH, json=payload,
+                    headers=self._headers, timeout=(10, 60), allow_redirects=False,
+                )
+        except ApiRateLimitError as exc:
+            # 限速槽只在发请求前失败，明确没有创建；允许下次再尝试。
+            error = ProfileCreationError(str(exc))
+            error.diagnostic = exc.diagnostic
+            raise error from None
         except requests.RequestException:
             # 底层异常可能包含凭据；不向上透传异常原文。
             raise ProfileCreationUncertain("创建请求未得到有效响应，请核查 AdsPower 是否已创建环境") from None
@@ -304,16 +321,21 @@ class AdsPowerProfileClient:
         if not isinstance(environment_id, str) or not environment_id.strip():
             raise ProfileValidationError("请提供已创建环境的 ID")
         try:
-            with requests.Session() as session:
+            with self.api_slot(), requests.Session() as session:
                 session.trust_env = False
                 response = session.get(
                     self.base_url + "/api/v1/browser/start",
-                    params={"user_id": environment_id.strip(), "ip_tab": 1, "headless": 0},
+                    params={"user_id": environment_id.strip(), "ip_tab": 1, "headless": 0,
+                            "launch_args": json.dumps(STARTUP_LAUNCH_ARGS)},
                     headers=self._headers, timeout=(10, 60), allow_redirects=False,
                 )
             if response.status_code != 200:
                 raise EnvironmentOpenError("AdsPower 打开环境接口返回错误状态")
             body = response.json()
+        except ApiRateLimitError as exc:
+            error = EnvironmentOpenError(str(exc))
+            error.diagnostic = exc.diagnostic
+            raise error from None
         except (requests.RequestException, ValueError):
             raise EnvironmentOpenError("AdsPower 打开环境请求失败，请手动核对环境状态") from None
         if not isinstance(body, dict) or type(body.get("code")) is not int or body["code"] != 0:
