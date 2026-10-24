@@ -77,6 +77,16 @@ class ProfileHomePageTests(unittest.TestCase):
         self.assertTrue(self.page.url.endswith('/example.surname.123'))
         self.assertFalse(self.page.is_closed())
 
+    def test_new_account_button_and_shortcuts_numeric_link_open_original_profile_once(self):
+        self.fixture(destination='/profile.php?id=700000000000001')
+        self.page.get_by_role('button', name='Your profile', exact=True).evaluate('e=>e.setAttribute("aria-label","Account, your profile")')
+        self.page.locator('#dynamic-popup').evaluate('''e=>{
+            e.style.display='block';e.setAttribute('role','navigation');e.setAttribute('aria-label','Shortcuts');
+            e.querySelector('a').href='/profile.php?id=700000000000001';
+        }''')
+        self.assertEqual(self.open(),'opened')
+        self.assertEqual(self.page.evaluate('[window.avatarClicks,window.profileClicks]'),[0,1])
+
     def test_expanded_menu_is_not_closed_again(self):
         self.fixture(expanded=True)
         self.open()
@@ -186,7 +196,9 @@ class ProfileHomeFlowTests(unittest.TestCase):
         from account_creation.workflow_state import WorkflowState
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        journal_patcher = patch.object(workflow, 'WorkflowState', side_effect=lambda env, identity: WorkflowState(env, identity, directory=directory.name))
+        # 本组隔离原个人账号链路；新增主页整链路由page_workflow离线浏览器测试覆盖。
+        journal_patcher = patch.object(workflow, 'WorkflowState', side_effect=lambda env, identity, **options:
+            WorkflowState(env, identity, directory=directory.name, require_page_creation=False))
         journal_patcher.start()
         self.addCleanup(journal_patcher.stop)
         browser_call_patcher = patch.object(workflow, 'bounded_browser_call',
@@ -339,6 +351,10 @@ class ProfileHomeFlowTests(unittest.TestCase):
         notification_patcher = patch.object(webmail, 'allow_facebook_notifications')
         notification_patcher.start()
         self.addCleanup(notification_patcher.stop)
+        for module in (webmail, workflow):
+            cleanup_patcher = patch.object(module, 'ensure_facebook_notifications_ready', return_value='ready')
+            cleanup_patcher.start()
+            self.addCleanup(cleanup_patcher.stop)
         # 此组装配测试全部使用MagicMock页面；入口mock返回即表示账号弹窗就绪。
         # 异步渲染和真实DOM核对由test_account_creation_workflow中的离线浏览器覆盖。
         stage_patcher = patch.object(workflow, 'center_stage',

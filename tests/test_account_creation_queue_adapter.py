@@ -16,7 +16,7 @@ from account_creation import batch, batch_state, completion_date, queue_adapter,
 from account_creation.batch_state import BatchStateError, BatchStore
 from account_creation.profiles import ProfileCreationUncertain
 from account_creation.registration import RegistrationReviewRequired
-from account_creation.workflow_state import WorkflowState, STEPS
+from account_creation.workflow_state import WorkflowState, STEPS, PAGE_STEPS
 from shared.environment_lock import environment_lock
 
 
@@ -73,6 +73,16 @@ class AdapterTests(unittest.TestCase):
         return self.adapter.execute(task_id=task_id, config=config or self.config,
                                     environment_id=environment,
                                     on_environment_created=callback or MagicMock())
+
+    def test_page_refusal_optional_result_survives_completed_recovery(self):
+        self.login_mock.return_value = SimpleNamespace(environment_id=ENV, facebook_home_status='opened',
+            page_creation_required=True, page_creation_status='unavailable', page_id=None,
+            page_creation_restriction='too_many_pages', completed_on='2026-10-22')
+        result = self.execute()
+        self.assertEqual((result['outcome'], result['page_creation_result'], result['completed_on']),
+                         ('completed', '无法创建主页', '2026-10-22'))
+        self.login_mock.side_effect = AssertionError('Must not replay completed business')
+        self.assertEqual(self.execute(environment=ENV)['page_creation_result'], '无法创建主页')
 
     def ready(self, *, completed=False, closed=False, date=None):
         a = self.account
@@ -262,7 +272,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual((first['outcome'], first['completed_on']), ('close_pending', '2026-10-20'))
         self.assertEqual(self.login_mock.call_count, 1)
         self.assertEqual(self.close_mock.call_count, 4)
-        self.assertEqual(self.sleep_mock.call_args_list, [unittest.mock.call(20)] * 3)
+        self.assertEqual(self.sleep_mock.call_args_list, [unittest.mock.call(15)] * 3)
         self.login_mock.reset_mock()
         self.close_mock.side_effect = None
         later = self.execute(environment=ENV)
@@ -341,6 +351,44 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.row()['completed_on'], '2026-10-19')
         self.close_mock.assert_not_called()
         self.login_mock.assert_not_called()
+
+    def test_verified_page_crash_before_queue_completion_keeps_original_day_and_environment(self):
+        directory = self.root / 'new-page-workflow'
+        state = WorkflowState(ENV, 'f' * 64, directory=directory, require_page_creation=True)
+        state.metadata('key_digest', 'e' * 64)
+        for step in STEPS:
+            state.mark(step)
+        self.assertIsNone(state.record['completed_on'])
+
+        def login(*args, **kwargs):
+            current = WorkflowState(ENV, 'f' * 64, directory=directory, require_page_creation=True)
+            if current.page_status('verify') != 'done':
+                for step in PAGE_STEPS[:-1]:
+                    current.mark_page(step)
+                current.finish_page('700000000000001')
+            obj = object.__new__(workflow.Workflow)
+            obj.environment_id, obj.state, obj.op, obj.key = ENV, current, webmail, None
+            return obj.result('resumed')
+
+        self.login_mock.side_effect = login
+        original = BatchStore.update
+
+        def update(store, *args, **kwargs):
+            if kwargs.get('outcome') == 'completed':
+                raise BatchStateError('offline crash gap')
+            return original(store, *args, **kwargs)
+
+        with patch('account_creation.workflow_state.beijing_today', return_value='2026-10-22'), \
+                patch.object(BatchStore, 'update', update):
+            self.assertEqual(self.execute()['outcome'], 'review')
+        self.close_mock.assert_not_called()
+        with patch('account_creation.workflow_state.beijing_today', return_value='2026-10-23') as clock:
+            result = self.execute(environment=ENV)
+        clock.assert_not_called()
+        self.assertEqual((result['outcome'], result['completed_on']), ('completed', '2026-10-22'))
+        self.client.create_profile.assert_called_once()
+        loaded = WorkflowState(ENV, 'f' * 64, directory=directory, require_page_creation=True)
+        self.assertEqual(loaded.record['page_creation']['page_id'], '700000000000001')
 
     def test_query_exact_id_returns_only_actual_numeric_serial_without_business(self):
         for serial in ('2058', 2058):

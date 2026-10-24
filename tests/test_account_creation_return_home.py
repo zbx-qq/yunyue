@@ -7,6 +7,7 @@ from unittest.mock import patch
 from playwright.sync_api import Error as PlaywrightError, Locator, sync_playwright
 
 from account_creation import return_home as nav
+from account_creation.api_diagnostics import ApiDiagnostic, error_diagnostic
 
 
 CENTER = 'https://accountscenter.facebook.com/password_and_security/'
@@ -14,6 +15,13 @@ SETTINGS = 'https://www.facebook.com/settings/'
 
 
 class ReturnHomeTests(unittest.TestCase):
+    def test_missing_home_main_keeps_exact_check_in_diagnostic(self):
+        self.home_main = False
+        with self.assertRaises(nav.ReturnHomeReviewRequired) as caught:
+            self.go_home()
+        diagnostic = ApiDiagnostic.decode(error_diagnostic(caught.exception))
+        self.assertEqual((diagnostic.stage, diagnostic.reason), ('home_main', 'ui_timeout'))
+
     @classmethod
     def setUpClass(cls):
         cls.driver = sync_playwright().start()

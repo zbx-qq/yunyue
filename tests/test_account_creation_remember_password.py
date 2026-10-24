@@ -6,6 +6,7 @@ from playwright.sync_api import Locator, Error as PlaywrightError, sync_playwrig
 
 from account_creation import remember_password as remember
 from account_creation.registration import RegistrationReviewRequired
+from account_creation.api_diagnostics import ApiDiagnostic, error_diagnostic
 
 
 CARD = '''<section id="card"><div><h3><span>Remember Password</span></h3>
@@ -59,17 +60,107 @@ class RememberPasswordPageTests(unittest.TestCase):
         self.assertEqual(self.page.get_by_role('button', name='Your profile').get_attribute('aria-expanded'), 'false')
         self.assertEqual(self.accept(status='done'), 'absent')
 
+    def new_shortcuts_fixture(self, *, name='Example Surname', href='/profile.php?id=700000000000001'):
+        self.fixture()
+        self.page.locator('[aria-label="Your profile"]').evaluate('''e=>{
+            e.setAttribute('aria-label','Account, your profile');
+            e.innerHTML='<svg role="img" aria-label="Your profile"></svg>';
+        }''')
+        self.page.locator('#identity').evaluate('e=>e.remove()')
+        self.page.evaluate('''({name,href})=>{
+            const nav=document.createElement('nav');nav.setAttribute('aria-label','Shortcuts');
+            const a=document.createElement('a');a.href=href;a.textContent=name;nav.append(a);document.body.prepend(nav);
+        }''', {'name':name,'href':href})
+
+    def test_new_account_button_and_numeric_shortcuts_identity_accept_once(self):
+        for waiting in (False, True):
+            if waiting:
+                self.page = self.context.new_page()
+                self.page.goto('https://www.facebook.com/')
+            self.new_shortcuts_fixture()
+            self.events.clear()
+            self.assertEqual(self.accept(wait_for_profile=waiting),'accepted')
+            self.assertEqual(self.page.evaluate('actions.ok'),1)
+            self.assertEqual(self.events,['attempting','done'])
+            self.assertEqual(self.page.get_by_role('button',name='Account, your profile').get_attribute('aria-expanded'),'false')
+
+    def test_new_shortcuts_wrong_duplicate_or_unsafe_identity_never_accepts(self):
+        for kind in ('wrong','duplicate','query','target','feed'):
+            self.new_shortcuts_fixture(name='Other Person' if kind=='wrong' else 'Example Surname',
+                href='/profile.php?id=700000000000001&next=https://example.invalid' if kind=='query' else '/profile.php?id=700000000000001')
+            self.events.clear()
+            if kind=='duplicate':self.page.locator('nav a').evaluate('e=>e.after(e.cloneNode(true))')
+            if kind=='target':self.page.locator('nav a').evaluate('e=>e.target="_blank"')
+            if kind=='feed':self.page.locator('nav').evaluate('e=>{e.removeAttribute("aria-label");e.setAttribute("role","main")}')
+            with self.assertRaises(RegistrationReviewRequired):self.accept()
+            self.assertEqual(self.page.evaluate('actions.ok'),0)
+            self.assertEqual(self.events,[])
+
+    def test_new_account_menu_numeric_identity_is_scoped_away_from_feed(self):
+        self.fixture()
+        self.page.locator('[aria-label="Your profile"]').evaluate('e=>e.setAttribute("aria-label","Account, your profile")')
+        self.page.locator('#identity').evaluate('''a=>{
+            const menu=document.createElement('div');menu.setAttribute('role','menu');menu.setAttribute('aria-label','Account');
+            menu.hidden=true;a.replaceWith(menu);menu.append(a);a.hidden=false;a.href='/profile.php?id=700000000000001';
+            const privacy=document.createElement('button');privacy.textContent='Settings & privacy';menu.append(privacy);
+            document.querySelector('[aria-label="Account, your profile"]').onclick=function(){
+                const opened=this.getAttribute('aria-expanded')==='true';this.setAttribute('aria-expanded',String(!opened));menu.hidden=opened;
+            };
+            const feed=a.cloneNode(true);feed.id='feed-copy';feed.textContent='Other Person';document.body.append(feed);
+        }''')
+        self.assertEqual(self.accept(),'accepted')
+        self.assertEqual(self.page.evaluate('actions.ok'),1)
+
     def test_absent_prompt_skips_unrelated_ok_without_identity_menu(self):
         self.page.set_content('<button>OK</button>')
         self.assertEqual(self.accept(), 'absent')
         self.assertEqual(self.events, [])
 
     def test_hidden_card_ignored(self):
-        for attr in ('hidden', 'aria-hidden'):
-            self.fixture()
-            self.page.locator('#card').evaluate('(e,a)=>e.setAttribute(a,"true")', attr)
-            self.assertEqual(self.accept(), 'absent')
-            self.assertEqual(self.page.evaluate('actions.ok'), 0)
+        self.page.locator('#card').evaluate('e=>e.hidden=true')
+        self.assertEqual(self.accept(), 'absent')
+        self.assertEqual(self.page.evaluate('actions.ok'), 0)
+
+    def test_visible_aria_hidden_prompt_is_not_silently_skipped(self):
+        self.page.locator('#card').evaluate('e=>e.setAttribute("aria-hidden","true")')
+        with self.assertRaises(RegistrationReviewRequired) as caught:
+            self.accept()
+        diagnostic = ApiDiagnostic.decode(error_diagnostic(caught.exception))
+        self.assertEqual((diagnostic.stage, diagnostic.reason), ('remember_locate', 'ui_obscured'))
+        self.assertEqual(self.page.evaluate('actions.ok'), 0)
+        self.assertEqual(self.events, [])
+
+    def test_plain_text_title_supported_without_heading_role(self):
+        self.page.locator('#card h3').evaluate('e=>e.replaceWith(...e.childNodes)')
+        self.assertEqual(self.accept(), 'accepted')
+        self.assertEqual(self.page.evaluate('actions.ok'), 1)
+
+    def test_temporarily_obscured_card_waits_until_active(self):
+        self.page.locator('#card').evaluate('e=>{e.setAttribute("aria-hidden","true");setTimeout(()=>e.removeAttribute("aria-hidden"),70)}')
+        self.assertEqual(self.accept(), 'accepted')
+        self.assertEqual(self.page.evaluate('actions.ok'), 1)
+
+    def test_buttons_rendered_after_title_are_awaited_before_accepting(self):
+        self.page.locator('#accept').evaluate('e=>{const placeholder=document.createElement("i");e.replaceWith(placeholder);setTimeout(()=>placeholder.replaceWith(e),70)}')
+        self.assertEqual(self.accept(), 'accepted')
+        self.assertEqual(self.events, ['attempting', 'done'])
+        self.assertEqual(self.page.evaluate('actions.ok'), 1)
+
+    def test_ready_card_and_absent_optional_card_have_no_fixed_pause(self):
+        with patch.object(self.page, 'wait_for_timeout', side_effect=AssertionError('unexpected fixed pause')):
+            self.assertEqual(self.accept(), 'accepted')
+            self.assertEqual(self.accept(status='done'), 'absent')
+
+    def test_inactive_replica_does_not_confuse_active_card_or_dismissal(self):
+        self.page.locator('#card').evaluate('e=>{const copy=e.cloneNode(true);copy.id="inactive";copy.setAttribute("aria-hidden","true");e.after(copy)}')
+        self.assertEqual(self.accept(), 'accepted')
+        self.assertEqual(self.page.evaluate('actions.ok'), 1)
+
+    def test_malformed_prompt_has_specific_sanitized_reason(self):
+        self.page.locator('#card > div > span').evaluate('e=>e.remove()')
+        with self.assertRaises(RegistrationReviewRequired) as caught:
+            self.accept()
+        self.assertEqual(ApiDiagnostic.decode(error_diagnostic(caught.exception)).reason, 'ui_structure')
 
     def test_missing_description_or_local_buttons_does_not_use_outside_controls(self):
         for selector in ('#card > div > span', '#card [aria-label="Not Now"]', '#card [aria-label="Close"]'):
@@ -91,8 +182,10 @@ class RememberPasswordPageTests(unittest.TestCase):
 
     def test_disabled_ok_is_not_clicked(self):
         self.page.locator('#accept').evaluate('e=>e.disabled=true')
-        with self.assertRaises(RegistrationReviewRequired):
+        with self.assertRaises(RegistrationReviewRequired) as caught:
             self.accept()
+        self.assertEqual(ApiDiagnostic.decode(error_diagnostic(caught.exception)).stage, 'remember_accept')
+        self.assertEqual(ApiDiagnostic.decode(error_diagnostic(caught.exception)).reason, 'ui_timeout')
         self.assertEqual(self.events, [])
 
     def test_wrong_or_duplicate_identity_not_accepted(self):

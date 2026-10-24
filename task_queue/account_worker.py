@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import importlib
 import json
+import os
 import time
 from pathlib import Path
 
@@ -36,7 +37,11 @@ class AccountRunner:
                     number = metadata.get('serial_number')
                     self.store.save_number(row['task_id'], number)
                 email = self.store.cipher.open(row['address'], row['task_id'])['email']
-                self.sheet.write_result(email, number, row['completed_on'])
+                if row['page_creation_result']:
+                    self.sheet.write_result(email, number, row['completed_on'],
+                                            page_creation_result=row['page_creation_result'])
+                else:
+                    self.sheet.write_result(email, number, row['completed_on'])
                 self.store.reported(row['task_id'])
             except Exception:
                 # 保留 completed；异常/网络重试绝不回到 execute，不存第三方错误原文。
@@ -69,7 +74,8 @@ class AccountRunner:
                 if environment is not None:
                     self.store.bind_environment(row['task_id'], environment)
                 if result['outcome'] in {'completed', 'close_pending'}:
-                    self.store.complete(row['task_id'], environment, result.get('completed_on'))
+                    self.store.complete(row['task_id'], environment, result.get('completed_on'),
+                                        page_creation_result=result.get('page_creation_result', ''))
                 else:
                     failed = result['outcome'] == 'failed'
                     self.store.stop(row['task_id'], 'execution_failed' if failed else 'execution_review', failed=failed)
@@ -90,6 +96,18 @@ def load_adapter(path, runtime):
         raise AccountStateError('账号创建适配器未就绪：需要 factory(runtime)、execute 和 query_environment') from None
 
 
+def _read_api_key_file(value):
+    if not isinstance(value, str) or not value.strip() or not Path(value).is_absolute():
+        raise AccountStateError('AdsPower API密钥文件必须使用绝对路径')
+    try:
+        key = Path(value).read_text(encoding='utf-8-sig').strip()
+    except (OSError, UnicodeError, ValueError):
+        raise AccountStateError('AdsPower API密钥文件无法读取') from None
+    if not key or not key.isascii() or any(char.isspace() for char in key):
+        raise AccountStateError('AdsPower API密钥文件内容无效')
+    return key
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='独立 Google 表格账号队列；status 只读，完成回填数字编号和实际完成日期')
     parser.add_argument('--config', required=True, help='仓库外 JSON 配置文件，不自动读取 .env 或 test.py')
@@ -101,12 +119,17 @@ def main(argv=None):
     mode.add_argument('--watch', action='store_true', help='显式持续扫描/创建/回填')
     mode.add_argument('--resume', metavar='TASK_ID', help='仅将已绑定原环境的失败项恢复待执行，不立即运行')
     args = parser.parse_args(argv)
+    previous_api_key = os.environ.get('ADSPOWER_API_KEY')
+    key_applied = False
     try:
         config = json.loads(Path(args.config).read_text(encoding='utf-8-sig'))
         sheet = SheetClient(**config['google'])
         runtime = config.get('execution', {})
         adapter = None
         if args.run_once or args.watch or (args.deliver_only and config.get('adapter')):
+            if 'api_key_file' in runtime:
+                os.environ['ADSPOWER_API_KEY'] = _read_api_key_file(runtime['api_key_file'])
+                key_applied = True
             adapter = load_adapter(config.get('adapter', ''), runtime)
         store = AccountStore(config.get('database', str(DEFAULT_DATABASE)), sheet.source)
         runner = AccountRunner(store, sheet, adapter, group_id=config.get('group_id', '0'))
@@ -146,6 +169,12 @@ def main(argv=None):
     except Exception:
         print('账号队列停止，请核查外部配置或原记录；不输出凭据和第三方响应')
         return 2
+    finally:
+        if key_applied:
+            if previous_api_key is None:
+                os.environ.pop('ADSPOWER_API_KEY', None)
+            else:
+                os.environ['ADSPOWER_API_KEY'] = previous_api_key
 
 
 if __name__ == '__main__':

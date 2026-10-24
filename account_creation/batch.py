@@ -4,6 +4,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import re
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
@@ -21,6 +22,7 @@ from account_creation.cover_files import CoverStore, DEFAULT_BACKGROUND_DIRECTOR
 from account_creation.profile_remark import AdsPowerRemarkClient, ProfileRemarkReviewRequired
 from account_creation.registration import RegistrationState, registration_identity, normalize_current_profile_name
 from shared.environment_lock import EnvironmentInUse, environment_lock
+from account_creation.page_submit_fallback import page_submission_attempt
 
 
 class BatchInputError(ValueError):
@@ -28,7 +30,9 @@ class BatchInputError(ValueError):
 
 
 AUTO_RETRY_LIMIT = 3
-AUTO_RETRY_DELAY = 20
+AUTO_RETRY_DELAY = 15
+MAX_ACTIVE_TASKS = 3
+BATCH_PAUSE_SECONDS = 10
 
 
 @dataclass(frozen=True, repr=False)
@@ -56,6 +60,8 @@ class BatchResult:
     reason: str = ''
     diagnostic: str = ''
     completed_on: str | None = None
+    page_creation_result: str = ''
+    recovery: dict | None = field(default=None, repr=False)
 
 
 def _digest(text):
@@ -134,8 +140,13 @@ class BatchClient(AdsPowerRemarkClient):
             if active() == 'Inactive':
                 return
             self._remark_request('GET', '/api/v1/browser/stop', params={'user_id': environment})
-            if active() != 'Inactive':
-                raise BatchStateError('环境关闭尚未确认')
+            for attempt in range(6):
+                if active() == 'Inactive':
+                    return
+                if attempt < 5:
+                    time.sleep(1)
+            from account_creation.api_diagnostics import attach_diagnostic
+            raise attach_diagnostic(BatchStateError('环境关闭尚未确认'), 'browser_stop', 'timeout')
 
 
 def _safe_reason(exc):
@@ -148,6 +159,7 @@ def _safe_reason(exc):
         'AvatarError': 'avatar', 'AvatarReviewRequired': 'avatar',
         'CoverError': 'cover', 'CoverReviewRequired': 'cover',
         'RegistrationError': 'registration', 'RegistrationReviewRequired': 'registration',
+        'PageCreationReviewRequired': 'page_creation',
         'WebmailLoginError': 'webmail', 'InvitationMailError': 'invitation',
         'BrowserConnectionError': 'browser_control', 'WebmailEnvironmentBusy': 'busy',
         'NotificationPermissionError': 'notifications', 'SettingsNavigationReviewRequired': 'settings',
@@ -210,7 +222,8 @@ def prepare_account(account, options, store, client, *, on_environment_created=N
         if on_environment_created is not None:
             on_environment_created(row['environment'])
         if row['outcome'] == 'completed' and row['close_state'] == 'closed':
-            return BatchResult(account.row, row['environment'], 'completed', completed_on=row['completed_on'])
+            return BatchResult(account.row, row['environment'], 'completed', completed_on=row['completed_on'],
+                               page_creation_result=row['page_creation_result'])
         if row['outcome'] != 'completed' and not row['images_ready']:
             _reserve_images(row['environment'], options)
             store.update(account.account, account.fingerprint, images_ready=1)
@@ -267,32 +280,60 @@ def execute_account(account, options, database, token, workers=1, *, login=None,
                         result = login(environment, account.config, options)
                     if result.environment_id != environment or result.facebook_home_status != 'opened':
                         raise BatchStateError('完整流程未确认回到首页，保留页面核查')
+                    from account_creation.page_restriction import RESTRICTIONS
+                    unavailable = (getattr(result, 'page_creation_required', False)
+                        and getattr(result, 'page_creation_status', None) == 'unavailable'
+                        and getattr(result, 'page_creation_restriction', None) in RESTRICTIONS
+                        and getattr(result, 'page_id', None) is None)
+                    if getattr(result, 'page_creation_required', False) and not unavailable and (
+                            getattr(result, 'page_creation_status', None) != 'verified'
+                            or not isinstance(getattr(result, 'page_id', None), str)
+                            or not re.fullmatch(r'[1-9][0-9]*', result.page_id)
+                            or getattr(result, 'completed_on', None) is None):
+                        raise BatchStateError('公共主页及首次成功日期未确认，保留页面核查')
                 except Exception as exc:
                     reason = _safe_reason(exc)
-                    diagnostic = error_diagnostic(exc)
+                    diagnostic = _record_failure(database, account, environment, 'failed', exc)
                     store.update(account.account, account.fingerprint, outcome='failed', reason=reason, diagnostic=diagnostic)
                     return BatchResult(account.row, environment, 'failed', reason, diagnostic)
                 row = store.update(account.account, account.fingerprint, outcome='completed',
-                                   completed_on=getattr(result, 'completed_on', None), reason='', diagnostic='')
+                                   completed_on=getattr(result, 'completed_on', None), reason='', diagnostic='',
+                                   page_creation_result='无法创建主页' if unavailable else '')
             if row['close_state'] != 'closed':
                 try:
                     (client or BatchClient(options.base_url)).close_completed(environment)
                     store.update(account.account, account.fingerprint, close_state='closed', reason='', diagnostic='')
                 except Exception as exc:
-                    diagnostic = error_diagnostic(exc)
+                    diagnostic = _record_failure(database, account, environment, 'close_pending', exc)
                     store.update(account.account, account.fingerprint, reason='close_pending', diagnostic=diagnostic)
                     return BatchResult(account.row, environment, 'close_pending', 'close_pending', diagnostic,
-                                       completed_on=row['completed_on'])
-            return BatchResult(account.row, environment, 'completed', completed_on=row['completed_on'])
+                                       completed_on=row['completed_on'], page_creation_result=row['page_creation_result'])
+            return BatchResult(account.row, environment, 'completed', completed_on=row['completed_on'],
+                               page_creation_result=row['page_creation_result'])
     except Exception as exc:
-        return BatchResult(account.row, environment, 'review', _safe_reason(exc), error_diagnostic(exc))
+        return BatchResult(account.row, environment, 'review', _safe_reason(exc),
+                           _record_failure(database, account, environment, 'review', exc))
+
+
+def _record_failure(database, account, environment, outcome, error):
+    from account_creation.failure_history import record_failure
+    from account_creation.ui_diagnostics import diagnose
+    diagnostic = error_diagnostic(diagnose(error, 'workflow'))
+    try:
+        record_failure(database, environment, account.row, outcome, diagnostic)
+    except (OSError, ValueError):
+        # 最后一次原因仍由原批量索引保存；不能因日志故障重新执行业务。
+        print(f'行 {account.row}：失败历史追加未确认，请保留批量索引中的诊断', flush=True)
+    return diagnostic
 
 
 def execute_with_retries(account, options, database, token, workers=1, *, on_window_opened=None):
     """一次人工批量启动中，失败后最多续跑三次；不重新准备环境或分配图片。"""
+    submit_budget = {'failed_checks': 0}
     for attempt in range(AUTO_RETRY_LIMIT + 1):
-        result = execute_account(account, options, database, token, workers,
-                                 on_window_opened=on_window_opened)
+        with page_submission_attempt(attempt, AUTO_RETRY_LIMIT, submit_budget):
+            result = execute_account(account, options, database, token, workers,
+                                     on_window_opened=on_window_opened)
         if result.outcome not in {'failed', 'close_pending'} or result.reason == 'state':
             return result
         if attempt == AUTO_RETRY_LIMIT:
@@ -367,8 +408,8 @@ def _cadenced_worker(worker, account, options, database, token, connection):
 
 def run_batch(accounts, options, *, workers=None, store=None, client=None,
               executor_factory=None, worker=execute_with_retries, report=None, announce=None):
-    if workers is not None and (type(workers) is not int or not 1 <= workers <= 8):
-        raise BatchInputError('显式并发上限须为 1 至 8；省略时按窗口打开后15秒启动下一项')
+    if workers is not None and (type(workers) is not int or not 1 <= workers <= MAX_ACTIVE_TASKS):
+        raise BatchInputError(f'显式并发上限须为 1 至 {MAX_ACTIVE_TASKS}；每批最多{MAX_ACTIVE_TASKS}项，全部结束后等待{BATCH_PAUSE_SECONDS}秒再运行下一批')
     if options.current_profile_name is not None and len(accounts) != 1:
         raise BatchInputError('当前页面姓名参数只允许单项续跑')
     if not accounts:
@@ -382,12 +423,14 @@ def run_batch(accounts, options, *, workers=None, store=None, client=None,
             report(result)
     with environment_lock('account-creation-batch-coordinator', store.locks):
         cadenced = workers is None
-        capacity = len(accounts) if cadenced else workers
+        # 每条任务保留本批名额直至全部重试结束；本批中途完成不补下一批。
+        capacity = min(len(accounts), MAX_ACTIVE_TASKS) if cadenced else workers
         factory = executor_factory or (_TaskProcessExecutor if cadenced else lambda: ProcessPoolExecutor(
             max_workers=workers, mp_context=multiprocessing.get_context('spawn')))
         with ExitStack() as connections, factory() as executor:
             pending, iterator, exhausted, broken = {}, iter(accounts), False, False
             opening, next_launch = None, 0.0
+            group_issued, total_issued = 0, 0
             while pending or not exhausted:
                 # 先读取通知再处理完成结果：即使刚打开就失败，也保留15秒间隔。
                 if opening is not None:
@@ -415,13 +458,24 @@ def run_batch(accounts, options, *, workers=None, store=None, client=None,
                         emit(BatchResult(account.row, None, 'review', 'worker_interrupted'))
                     if isinstance(executor, _TaskProcessExecutor):
                         executor.reap(future)
+                if not pending and group_issued == MAX_ACTIVE_TASKS:
+                    # 有限清单结束后无需再等；下一批不能提前领取、创建或分配图片。
+                    if total_issued >= len(accounts):
+                        exhausted = True
+                        break
+                    print(f'本批{group_issued}项已全部结束；{BATCH_PAUSE_SECONDS}秒后启动下一批', flush=True)
+                    time.sleep(BATCH_PAUSE_SECONDS)
+                    group_issued = 0
                 while (len(pending) < capacity and not exhausted and opening is None
+                       and group_issued < MAX_ACTIVE_TASKS
                        and (not cadenced or time.monotonic() >= next_launch)):
                     try:
                         account = next(iterator)
                     except StopIteration:
                         exhausted = True
                         break
+                    group_issued += 1
+                    total_issued += 1
                     if broken:
                         emit(BatchResult(account.row, None, 'review', 'worker_interrupted'))
                         continue
@@ -459,7 +513,7 @@ def run_batch(accounts, options, *, workers=None, store=None, client=None,
                         emit(BatchResult(account.row, row['environment'] if row else None, 'review', _safe_reason(exc), error_diagnostic(exc)))
                 if pending:
                     wait(pending, timeout=.1, return_when=FIRST_COMPLETED)
-                elif not exhausted and cadenced:
+                elif not exhausted and cadenced and group_issued < MAX_ACTIVE_TASKS:
                     time.sleep(min(.1, max(0, next_launch - time.monotonic())))
     return sorted(results, key=lambda item: item.row)
 
@@ -468,6 +522,7 @@ REASONS = {
     'creation_uncertain': '创建结果待核查，禁止重发；核实后用 --bind-row 绑定 ID',
     'creation_rejected': '创建未发送或被接口明确拒绝；排除原因后可重跑',
     'avatar': '头像步骤停止', 'cover': '背景图步骤停止', 'registration': '注册或恢复结果待核查',
+    'page_creation': '公共主页创建或最终核查待确认；保留原断点，Create Page按剩余预算重试点击',
     'webmail': '邮箱登录或环境占用待核查', 'invitation': '邀请邮件待核查',
     'browser_control': '浏览器控制连接待核查；尚未进入网页业务',
     'notifications': '通知授权待核查', 'settings': '设置导航待核查', 'two_factor': '双重验证入口待核查',
@@ -487,14 +542,15 @@ def print_result(result):
     label = {'completed': '成功并已关闭', 'failed': '失败，保留页面',
              'review': '待核查', 'close_pending': '已完成，关闭待核查'}.get(result.outcome, result.outcome)
     print(f'行 {result.row}：{label}；environment_id={result.environment or "尚未确认"}'
+          + (f'；{result.page_creation_result}' if result.page_creation_result else '')
           + (f'；{REASONS.get(result.reason, "进度需核查")}' if result.reason else '')
           + (f'；{ApiDiagnostic.decode(result.diagnostic).describe()}' if result.diagnostic else ''), flush=True)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='窗口打开后15秒启动下一项，前面任务继续执行；按原环境断点续跑')
+    parser = argparse.ArgumentParser(description=f'每批最多{MAX_ACTIVE_TASKS}项，全部结束后等待{BATCH_PAUSE_SECONDS}秒再运行下一批；按原环境断点续跑')
     parser.add_argument('--file', required=True, help='外部 UTF-8 文件，每行：邮箱 密码 First Last host:port:user:password')
-    parser.add_argument('--workers', type=int, help='兼容旧模式：显式限制同时执行数1至8；省略则按窗口打开后15秒启动下一项')
+    parser.add_argument('--workers', type=int, help=f'限制同时执行数1至{MAX_ACTIVE_TASKS}；每批最多{MAX_ACTIVE_TASKS}项，整批结束后等待{BATCH_PAUSE_SECONDS}秒；保留原开窗冷却')
     parser.add_argument('--group-id', help='默认沿用本机 PROFILE_CONFIG 的分组，不读取其中的账号资料')
     parser.add_argument('--base-url', default=profiles.DEFAULT_BASE_URL)
     parser.add_argument('--avatar-directory', default=str(DEFAULT_AVATAR_DIRECTORY))
@@ -510,8 +566,8 @@ def main(argv=None):
     selection.add_argument('--rows', type=int, nargs='+', help='只执行这些原始行号，按原清单顺序调度，例如18 19 20 21 22')
     parser.add_argument('--current-profile-name', help='账号改名后的当前页面姓名，仅配合--only-row续跑已有提交记录')
     args = parser.parse_args(argv)
-    if args.workers is not None and not 1 <= args.workers <= 8:
-        parser.error('--workers 必须为 1 至 8')
+    if args.workers is not None and not 1 <= args.workers <= MAX_ACTIVE_TASKS:
+        parser.error(f'--workers 必须为 1 至 {MAX_ACTIVE_TASKS}')
     if bool(args.bind_row is not None) != bool(args.environment_id):
         parser.error('--bind-row 与 --environment-id 必须一起提供')
     if args.only_row is not None and (args.bind_row is not None or args.check_only):
@@ -530,8 +586,8 @@ def main(argv=None):
                                args.invitation_business, current_name)
         group = args.group_id if args.group_id is not None else profiles.PROFILE_CONFIG.get('group_id', '0')
         accounts = read_accounts(args.file, group_id=group, options=options)
-        scheduling = ('窗口打开后15秒启动下一项，前面任务继续执行' if args.workers is None
-                      else f'兼容模式：同时执行上限 {args.workers}；窗口启动至少间隔15秒')
+        scheduling = (f'每批最多{MAX_ACTIVE_TASKS}项，全部结束后等待{BATCH_PAUSE_SECONDS}秒再运行下一批；'
+                      f'同时执行上限 {MAX_ACTIVE_TASKS if args.workers is None else args.workers}；保留原15秒开窗间隔')
         print(f'清单校验通过：{len(accounts)} 个账号；{scheduling}；失败后{AUTO_RETRY_DELAY}秒续跑，最多自动重试{AUTO_RETRY_LIMIT}次；成功关闭，失败保留', flush=True)
         if args.check_only:
             return 0

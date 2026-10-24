@@ -1,6 +1,78 @@
 # 账号创建模块
 
+2026-10-24用户明确删除5分钟等待及额外2轮自动恢复：一轮内仍15秒追加3次，失败保存证据/关窗后停止自动业务和跨轮关闭；仅用户明确点击重试才再执行。历史延迟waiting改为manual并保留原任务、环境、断点、证据和次数；不限制用户明确重试的累计轮数，关键不明提交保护不变。覆盖下文相关旧策略。
+
+2026-10-24账号导航兼容：线上只读确认按钮由Your profile变为Account, your profile，SVG仍叫Your profile；首页Shortcuts本人入口为profile.php?id数字ID，无/me/链接。新增profile_navigation统一精确匹配两种按钮及受限本人链接；Remember Password可在唯一Shortcuts本人链接精确核对姓名后点原卡片OK，未匹配时保留原菜单核查。本人主页/设置/返回首页/公共主页入口及最终核查统一使用兼容定位，不放宽姓名、唯一性、域名、target或ID检查；已知账户菜单还须匹配限定名称及账户控件。不明提交、单次OK及业务检查点保护不变。用户授权停止新领取并让当前批收尾，开发完成不自动恢复或重跑。
+
+2026-10-23三机恢复补充：recovery.py只由统一节点显式装配，保存原检查点/失败画面后关闭失败窗口，原环境和登录态不删；可恢复状态依旧通过原workflow核对账号、跳过已完成步骤，2FA及主页向导不明提交转人工，不清断点重建。额外最多2轮/300秒仅为跨轮调度，原轮内15秒追加3次保持。BatchResult末尾新增可选recovery元数据，旧调用兼容；close_completed改为一次stop后最多6次查询确认，未重发stop。旧手动批量入口仍保留失败页面，不自动采用统一恢复。
+
+2026-10-23三机最新参数：MAX_ACTIVE_TASKS=3，每机最多3项，三机合计9项；原15秒重试/最多追加3次、整批结束10秒、15秒开窗错峰保持。统一调度通过可选coordinated_images回调指定头像/背景文件名和摘要，原独立图片入口默认行为不变；已有环境继续原文件和全部断点。调度器、H5、持久化归属位于task_queue/account_cluster*，详见docs/account-cluster.md。仅部署基础服务，不能据此启动生产或重跑账号；覆盖下文四窗口历史约定。
+
+2026-10-23头像续跑补充：仅profile已done/avatar=attempting且原图片reserved或cancelled时，核对同账号背景后允许关闭唯一空闲Choose profile picture选择窗口；必须无已选文件/预览/Save/Cancel/进度，再等消失及本人主页确认，继续原图片。上传/预览/保存中未知窗口不关闭，原分配、预算、注册和Save防重不变。288仅通过原生产队列恢复原环境，不额外突破当前并发上限。
+
+2026-10-23最新调度授权：同时执行上限及每批数量为4；本批全部结束后仍等待10秒，业务失败/关闭核查重试等待15秒、首次加3次预算不变。生产Service.choose与指定行入口同步复用batch常量，原15秒开窗错峰、API冷却、原环境及全部断点保护不变。本次仅修改并离线验证，不启动任务；覆盖下文早期3项/20秒约定。
+
+2026-10-23用户授权超尺寸图片生成常规等比上传副本：avatar_files对2500万至6400万像素有效单帧图片仅在内存缩至最长边2048，原文件和原SHA256分配摘要保持；小图原字节上传，CoverStore同用。20MB/格式/解码/帧数及6400万源图上限仍停止，不跳过、不改游标或原环境断点。此次已停止生产并禁用自动启动，开发完成不能恢复服务；需用户后续明确启动指令。
+
 开始工作先读根目录 AGENTS.md、docs/architecture.md 和 docs/status/account_creation.md。
+
+2026-10-22新版填后状态补漏：用户提供姓名填写及Brand输入后的HTML，姓名label实际为Page nameInput Page name is valid.，_PAGE_NAME_LABEL增加该精确成功文案并仍拒绝invalid/未知/附加字段。新版输入框还以aria-hidden span镜像当前Brand文本；_category_has_unselected_content只在未选分支排除非列表内、内容等于当前输入的镜像，保留原文本/其他类别拒绝，并显式拒绝已有list/listitem。准确Brand option、所关联下拉、已选项及单次选择保护不变。仅离线核对和代码修复，不重跑真实任务；不把无CSS的空白/静态HTML通过当作真实填后React流程已通过。
+
+2026-10-22已收到135新版Brand下拉与选中区域HTML。下拉仍为带suggested searches名称的listbox/准确Brand option，已选仍为Selected values单项、CSS可见但aria-hidden的Brand文字、Remove Brand按钮及空值/收起的Search category；原Brand规则无需额外放宽。提供的空表单及下拉HTML配合按已选片段语义重建的无用户数据离线事件核对通过，连续prepare两次仅点击一次准确Brand，无其他类别/创建提交。此前四处兼容保留，真实任务未重跑，实际React交互及后续向导仍以用户运行核验为准。
+
+2026-10-22用户授权先兼容135新版表单的四处差异，暂不重跑：姓名同时识别Page name及原必填标签，类别同时识别Search category及原Category(required)，仅Search category新版可缺省Bio（内部tuple第三项None），原旧版仍要求Bio。提交定位及真实点击事件监视同时接受Create a Page/Create Page，仍限定原main且唯一可用，不匹配其他创建入口。prepare/复核/明确拒绝结束均兼容缺省Bio，未知textarea仍停止；新类别标签仅作字段名称兼容，Brand下拉/已选项结构、单次选择及严格Brand核查不变。真实新版Brand结构等待用户补HTML，测试继续使用明确标记的原虚构Brand fixture，不能宣称新版全流程已在线验证。
+
+2026-10-22用户补充近期尝试过多的新提示措辞：Cannot create Page: You have made too many attempts to create a Page recently. Please try again later. 映射原too_many_pages，沿既有明确拒绝处理，捕获后停止Create Page重新点击并按无法创建主页回填编号/日期/Page，E不动；短暂提示锁存及隐藏节点排除保持。不增加终态种类或Google接口，开发不重跑任务。
+
+2026-10-22用户纠正Create Page重试含义：是首次点击后最多追加三次真实点击，不是三次只读核查。本次批量execute_with_retries预算内，submit=attempting先核查当前Step1/明确平台拒绝；仍为原姓名/Brand的有效创建表单才允许重新调用Create Page点击，每轮至多一次，失败沿原20秒间隔进入下一轮。page_submit_fallback分别统计实际点击调用与提交后失败，两者四次且到最后一轮才截图并结束为无法创建主页，前置/其他阶段/只读检查不能充数。已经Step1、明确拒绝或终态不再点；注册、图片、2FA、向导Next/Done及环境创建的保护保持。submit_page_creation新增可选retry=False兼容参数，仅显式批量上下文可使用retry=True，不清除原持久化或页面标记。覆盖下文Create Page尝试后永不再点及“三次核查”的旧约定，开发不重跑任务。
+
+2026-10-22用户新增Step1未确认结束规则：本次自动执行内，Create Page提交已尝试且首次加三次续跑核查仍未确认Step1，在最后一次原环境锁内截图到C:\Users\Admin\Desktop\工作日志，截图成功后保存step1_unconfirmed_after_retries、截图绝对路径及首次结束日，按既有无法创建主页回填F/G/H，E不动。新增page_submit_fallback以ContextVar传递本次重试预算，仅计合格的提交后失败，不把注册/2FA/准备、初复核/最终复核/检查点或监视初始化失败计入；已有Step1或后续步骤不套用。截图/状态保存失败保留失败；不会重复提交、新建环境或伪造主页ID/verified。原workflow增加可选screenshot字段，旧记录缺省None，原两种平台明确拒绝仍按原规则结束。成功后仅按原关闭/补回填流程恢复，不重截或重做业务。覆盖下文“仅两种明确拒绝能结束”的历史限制；开发禁止重跑/启动任务。
+
+2026-10-22 Create Page提交过程新增固定事件日志：page_submit_log按原workflow文件摘要保存到work/account_creation/workflows/page_submissions/<摘要>.jsonl，终端同步显示；区分准备、初次复核、检查点落盘/监视启用、最终复核、点击调用/页面真实点击事件、等待Step1/平台提示及结果落盘。page_creation.submit_page_creation可选trace回调只供本包装配，默认兼容；page_workflow接入记录。事件未观察到/监视丢失不等同请求未发或服务器无响应，不能据此重发Create Page。短暂明确拒绝仍仅原两种可结束回填，其他创建错误只记录固定分类并失败；不保存错误原文、请求/响应正文、URL、凭据或姓名。自动续跑保留原提交诊断，旧无日志任务不补造点击证据；原环境防重、三条一批/十秒及20秒追加三次机制不变。开发不重跑任务。
+
+2026-10-22最新批量调度：MAX_ACTIVE_TASKS=3、BATCH_PAUSE_SECONDS=10。默认每批最多3条，本批全部返回最终结果（包括原重试和关闭重试）后等待10秒再领取/准备下一批；中途空出的名额不补下一批。末批不足3条照常处理，有限清单结束不额外等待。显式workers只允许1至3且不能绕过每批3条的屏障；本批原15秒开窗错峰、API限速、20秒/追加3次重试、原环境防重及失败保留均不变。work/run_sheet_batch.py复用同一调度并输出批大小/间隔。覆盖历史最多6项和完成一条补一条的说明；开发不启动任务。
+
+2026-10-22最终主页核查兼容：Edit profile允许原链接及新版无href按钮；同一局部页头姓名允许原按钮或标题，不能扩大到主区域凑身份。All/Posts允许两种根资料标签，活动候选仍须唯一且已选中。无href按钮不点击取ID，保留当前URL、根标签、About、其他资料链接及Ad Center数字ID交叉一致；链接型编辑入口仍验证about地址/ID。Done已尝试的原断点仅核查当前结果，不重发Done/Create Page。开发不重跑真实任务。
+
+2026-10-22 Step1新增当前主页创建成功浮动提示处理：click_contact_setup_next在Next启用后，按当前主页名称及完整was created提示查找，最多单次点击其局部Close/Dismiss，确认提示已隐藏/移除后复核Step1再点Next。不随机点击空白处、导航关闭按钮或刷新；提示不存在直接继续。关闭结果含糊只核查消失，不重发；失败附page_created_toast固定诊断并禁止Next。其他步骤与重试规则保持，禁止因此重跑真实任务。
+
+2026-10-22用户最新要求Step3至5沿用按步骤编号直接继续：Step 3 of 5→Skip、Step 4 of 5→Next、Step 5 of 5→Done。只保留Facebook域名、唯一活动Page creation form、准确步骤以及本区唯一启用按钮，等待后复核步骤。删除WhatsApp标题/号码/区号/Get code状态、受众标题/姓名说明/好友表单、通知标题/姓名说明/开关结构及状态快照等门槛；不填写或修改可选内容。保留full_name参数与辅助tuple返回兼容、原任务身份衔接、点击前防重标记和持久化attempting；最终主页核查及其他重试机制不变。本条覆盖下文旧Step3至5逐项检查及“未改”历史说明；开发不启动或重跑真实任务。
+
+2026-10-22用户最新要求Step2同样只检查Step 2 of 5，再点本区域唯一启用Next。_customize_setup_main只保留Facebook域名、唯一活动Page creation form和准确步骤，不再要求Customize标题、Pages可选表单、图片/Action Button标识或file控件；实际Action Button文案变化不应阻断。等待Next后复核步骤，保留原任务身份衔接、单次点击和断点不重发，不操作图片或行动按钮。覆盖下文旧Step2逐项检查说明；Step3至5未改，开发不重跑真实任务。
+
+2026-10-22用户最新要求Step1只按Step 1 of 5判断步骤并点本区域唯一可用Next，不让可选资料检查阻断。_contact_setup_controls保留Facebook/唯一main/Step1及原创建成功姓名证据，删除Contact/Location/Hours标题、可选表单/六字段空值、区号及营业时间快照检查；不填写或修改这些资料。原tuple返回保留、第二项为None。Next等待后复核步骤和原任务证据，单次点击与持久化attempting/未知不重发保持；不改变Step2至5。此要求覆盖下文旧“空白资料/默认选项都须核对”约定，开发不点击或重跑真实任务。
+
+2026-10-22最新例外：用户要求Create Page明确提示账号太新（1小时后）或近期创建过多时，也完成当前个人账号任务，表格回填编号/日期并另列写“无法创建主页”，不继续创建或延后重试。page_restriction在提交前安装临时观察器，提交checkpoint保存后启用，捕获短暂准确提示且只保留首个原因；限定原主页表单与姓名/Brand，未知提示/网络/未核查结果仍失败。原workflow保存restriction与当日日期，保留submit=attempting不伪造verify/page_id；批量v4和账号队列v3保存page_creation_result，适配器可选返回同字段，补回填不重做业务。旧记录默认空，不改旧日期。Google脚本需发布新版，H列结果只允许固定“无法创建主页”，status不动。开发禁止重跑真实任务或迁移真实库。
+
+公共主页已正式装配（2026-10-22，覆盖下文历史“尚未接入”说明）：用户要求接入。新增page_workflow，在原环境锁内接Workflow本人home完成后，按既有DOM步骤创建公共主页并核对实际ID。生产Workflow明确require_page_creation=True；原workflow JSON新增page_required/page_creation有序步骤和数字ID，保留原身份/注册/图片/2FA摘要。旧版未完成任务接新步骤，旧版home或批量已完成任务只保持原收尾/日期，不自动补建。每步尝试先落盘、完整目的页证据才done；Create Page借原checkpoint回调先存submit=attempting，只凭Step 1实名成功提示确认。attempting重跑只核查，不重发Create Page/Done或重开入口，原页未变化或候选丢失/歧义停止。公共主页恢复不调用注册/图片/2FA恢复，不重新分配已完成图片。Done后首次可靠ID即保存，verify恢复匹配原ID且禁止重复头像点击；最终ID/verified/北京时间首个成功日原子保存后才允许原批量完成及关闭。WebmailLoginResult末尾增加page_creation_required/page_creation_status/page_id；队列适配器字段、表格status、共享接口与生产运行授权不变。只做离线测试，不启动真实任务、迁移真实库、改清单/备注或提交上传。
+
+公共主页最终页面核查（2026-10-22）：用户已提供Done后主页与头像菜单。新增独立page_result.verify_created_page(page, full_name, expected_page_id=None)，仅核对已知HTTPS Facebook /profile.php资料地址、创建向导消失、Page profile content/Page navigation、Manage Page及局部页头/侧栏姓名；当前URL、All/About及同组资料标签、Edit profile和Ad Center路径必须提供同一数字ID。头像未展开最多点击一次，已展开只读核对Your profile菜单/me/姓名、See all profiles并复核主页身份；不切换身份、导航、重发Done/Create Page、读脚本或图片猜ID。原记录已有ID时须传入比对，差异停止。返回page_creation_status=verified/page_name/page_id/page_url，不能单独证明创建时间或本次新建，不返回账号任务completed/日期、不改业务状态。21项离线测试通过；尚未接环境锁/持久化创建记录、workflow/批量/队列，不执行真实任务，用户资料/完整DOM不入库。
+
+公共主页创建后第五步（2026-10-22）：用户要求通知选项保持默认，直接Done。click_notification_setup_done(page, full_name)限定Facebook域名、唯一活动Page creation form、Step 5 of 5/Stay informed about your Page、含预期主页名称的介绍及Pages表单，按准确名称只读核对两个原生checkbox/role=switch的实际checked与aria-checked一致并记录当前值；不固定改为开启/关闭，不调用开关写入API。等待本区唯一启用Done后复核步骤、姓名和两个值，变化/歧义停止，不恢复或覆盖；单页尝试标记先于点击，结果不明不重发，仅返回clicked。13项新增离线测试通过。Done后的页面/最终成功证据仍待用户提供，尚未接workflow/批量/队列、真实持久化断点或新完成判定，不执行真实任务。
+
+公共主页创建后第四步（2026-10-22）：用户明确不邀请好友，直接Next；附件实际为无好友列表的Add friends later界面。click_audience_setup_next(page, full_name)限定Facebook域名、唯一活动Page creation form、Step 4 of 5/Build your Page audience、含预期主页名称的Grow说明及Pages内Add friends later to help grow your Page标题。只读核对后等待本区唯一启用Next，再复核步骤/姓名/已知界面并单次点击；不点Previous/Learn more或邀请入口，不选择好友。隐藏副本排除，错名/未知邀请界面/重复/禁用停止，点击前同页标记防重，clicked不表示Step 5或向导完成。新增10项离线测试通过；未接workflow/批量/队列、真实断点或新完成判定，不执行真实任务，后续等待Step 5页面。
+
+公共主页创建后第三步（2026-10-22）：用户明确不绑定WhatsApp，直接Skip。click_whatsapp_setup_skip限定Facebook域名、唯一活动Page creation form、Step 3 of 5/Connect WhatsApp to your Page和Pages表单，核对WhatsApp number为空、Get code未启用及国家区号；不填/清号码、不发验证码或点击其他控件。等待本区唯一启用Skip后复核步骤/号码/区号，异常停止，同页尝试先于单次点击、结果不明不重发，clicked不代表Step 4或向导完成；跳过后确认弹窗/页面待用户提供。身份须沿用前序已核对创建记录，当前仍未接workflow/批量/队列、真实断点或新完成判定，只做离线验证，不执行真实任务。
+
+公共主页创建后第二步（2026-10-22）：用户要求主页头像和封面都不上传，直接Next。click_customize_setup_next限定Facebook域名、唯一活动Page creation form、Step 2 of 5/Customize your Page、Pages表单中的Add profile picture/Add cover photo/Add action button及两个空原生file控件；只读隐藏file数量，不调文件选择/拖放/原图片分配上传、不点行动按钮。Next等待后复核当前步骤和空文件，有待上传文件或未知结构停止，不清空或重发；同页尝试标记先于单次Next，clicked不表示Step 3或创建结束。该页无可靠主页姓名，完整装配必须沿用前序同一创建身份/状态，当前仍未接workflow/批量/队列或新成功判定。只开发和离线验证，不启动真实任务；后续等待WhatsApp步骤。
+
+公共主页创建后第一步（2026-10-22）：用户要求联系方式、地址等不填，直接Next。click_contact_setup_next限定Facebook域名、唯一活动Page creation form、Step 1 of 5、Finish setting up your Page及包含本次主页名称的完整成功提示；核对Pages内Contact/Location/Hours与六个空白联系/地址控件，不填写、不清空或覆盖。国家区号和营业时间保持现状，等待唯一启用Next后复核步骤/身份/空白字段及原选项，单次点击并保留同页防重标记，clicked仅表示调用完成。资料非空/状态变化/未知结构停止，不重发创建或Next，不把第一步成功提示当成向导完成。没有接workflow/批量/队列或新状态库/完成日期，不操作真实环境；后续等用户提供Step 2页面。
+
+公共主页表单阶段（2026-10-22）：prepare_page_creation_form仅在status=prepared且未提交时，限定/pages/creation/左侧Page creation form内Pages表单按标签填当前个人姓名、简介空白，输入Brand并点唯一建议列表中准确Brand选项；不取近似项或第一个候选。用户已补充已选结构：类别内唯一活动Selected values列表和唯一listitem须同时含CSS可见准确Brand文字及唯一活动Remove Brand按钮（兼容空白），只读核对该项自身aria-hidden显示文字，不放开其他隐藏控件或点击删除；外围Brand added/输入有效性提示不算类别。搜索清空收起、字段有效且按钮唯一启用才ready，未知/重复结构停止。submit_page_creation要求从原持久化记录传入prepared和可靠checkpoint('submitting')，调用方须持有环境锁；回调失败不点，结果不明不重发，只返回submitted_needs_review。当前仅提供强制回调契约，没有接实际状态库、workflow/批量/队列或新完成判定，不得用空回调跑真实业务。用户真实资料/DOM不入库，开发仅用虚构页面和检查点测试。
+
+公共主页第六步（2026-10-22）：click_get_started只处理用户提供的Create new Page介绍区，依据准确标题最近的含Get started链接的div定位，核对介绍文字、Back/Close和官方Facebook Page Terms入口，再按role=link点击Get started一次。真实href必须是HTTPS Facebook /pages/creation/同页非下载链接，忽略动态query值，等待启用后复核；隐藏旧副本、外部同名链接、错目标/打开方式或未知结构停止，同页尝试标记防重。clicked不表示后续表单就绪。当前六步未接完整workflow/批量/队列/状态库或新完成判定，后续等待主页名称和类别等元素，只开发离线测试，不运行真实任务。
+
+公共主页第五步（2026-10-22）：用户提供Public Page已选中的窗口及Next。click_public_page_next复用只读创建类型/单选框核对，确认Public Page实际checked和aria-checked为true、另一项未选，再点击同窗口唯一活动启用Next一次；排除aria-hidden禁用旧副本，不点span，不调用选择函数改选。等待Next后再次核对窗口和选择，点击前单页尝试标记防重，结果不明不重发；clicked不表示后续页面完成。当前共五步仍未装配workflow/批量/队列、持久化创建断点或新成功判定，不启动真实任务，后续等用户逐步提供元素。
+
+公共主页第四步（2026-10-22）：用户提供Public Page尚未选择的radio，只授权开发选择，暂不点Next。select_public_page限定唯一活动Create模态窗口和已知问题标题，以label内准确Public Page及说明定位原生radio，核对另一label为Upgrade your existing profile；未选才check，回读原生checked和aria-checked=true、另一项未选中后返回selected，已选中只读通过。隐藏旧副本排除，状态冲突、重复/未知结构、禁用及结果不明停止；同页尝试标记防重发。当前四步仍未装配完整workflow/批量/队列或新完成判定，持久化断点与创建提交留待后续逐步实现，不操作真实环境。
+
+公共主页逐步开发补充（2026-10-22）：第三步click_create_page_entry在唯一活动Select profile标题最近的含列表div面板内，核对Back to previous menu、唯一与full_name吻合的currently selected个人账号及列表项内唯一启用Create Page按钮，再单次点击入口；等待按钮后复核姓名，隐藏副本排除，错误/重复/禁用均停止，点击前记同页尝试且结果不明不重发。该入口不是最终创建表单提交，clicked只表示调用完成，Public Page选项及后续页面待用户继续提供。当前共三步均未接workflow/批量/队列、持久化创建断点或新完成判定；原有运行行为保持，开发只做离线验证。
+
+2026-10-22用户开始逐步提供公共主页创建元素。目标位置为2FA完成并返回本人首页之后、全流程完成日期及关闭环境之前。page_creation.open_profile_menu确认Facebook根路径和首页主体，按唯一活动Your profile按钮及aria-haspopup=dialog/aria-expanded打开菜单，已展开不重复点击；expanded仅表示按钮展开。第二步click_see_all_profiles(page, full_name)核对已展开头像、唯一活动Your profile对话框及其中唯一/me/姓名与当前个人账号一致，再单次点击该对话框唯一启用See all profiles按钮；隐藏副本不参与、不点内部span。返回clicked仅表示点击调用完成，后续选择页尚待用户提供；单页尝试标记在点击前设置，结果不明不重发。两步尚未接入workflow/批量/队列、变更原完成判定或增加CLI；完整创建及持久化防重留待后续逐步开发。只用虚构离线页面，不自动操作真实浏览器，用户完整DOM不入库。
+
+2026-10-22用户要求同时执行上限为6，且禁止修改后自动启动任务。batch.MAX_ACTIVE_TASKS=6覆盖此前默认不设容量上限的约定；保留workers=None的独立进程和开窗15秒节奏，满6项时不准备/领取下一项，已有任务最终结束才释放名额，20秒重试等待期间仍计入6项。显式旧workers模式仅接受1至6。重试次数、原环境及断点、成功关闭和失败保留窗口策略不变；限制的是同时执行任务，历史失败保留的闲置窗口不自动关闭。
+
+2026-10-22用户授权补齐通知请求和遮罩处理，但禁止开发时重跑。后续业务运行在原CDP授权后，经SystemInfo核实当前唯一浏览器PID，只对该进程中准确Facebook域名、Show notifications及唯一Allow/Block的原生请求使用UIA Invoke；网页Document内仿造控件不作为原生候选，不按桌面坐标或当前焦点操作。必须回读原生请求消失且Notification.permission=granted，才单次关闭名称Push notifications request、原通知说明及唯一Close均匹配的网页遮罩，再确认遮罩消失、业务区域解除隐藏且不再被覆盖，才处理记住密码/后续步骤。新建与续跑共用门禁，读取失败/未知请求/歧义/仍遮挡则记录固定诊断并停止，不强行移除DOM、不刷新或重做注册。Windows需pywinauto及可读的交互桌面；测试只用假UIA与离线页面，不读取/操作真实窗口。
 
 2026-10-20用户授权头像和背景图按数字顺序循环分配，覆盖早期“图片用完停止、不循环”的约定。两类图片独立循环，最后一张之后的新环境从当前目录第一张开始；已有环境始终保留原文件/摘要/状态/重传预算，不因新一轮循环重新上传或保存。AvatarStore共用分配工具升级图片库至v3，事务保留旧分配并解除跨环境文件唯一限制，各目录pool_cursors保存位置；v1/v2以原最大数字编号接续，分配和位置同事务提交，预检查/同环境重试不推进。目录空、图片损坏、重复编号、原图改变、循环位置损坏仍停止；不删除原索引或清空检查点。CoverStore使用独立库和位置。开发只操作临时图片/数据库和离线页面，不迁移真实分配库、执行任务或恢复生产。
 
@@ -113,3 +185,7 @@ Next后由独立函数单次Done，完整流程按下段最新授权继续返回
 完成顺序现为Done→×→首页，窗口尺寸已由上文创建/启动参数设置。×继续使用Back to Facebook Settings的语义入口，排除aria-hidden旧副本，不按SVG路径猜其他Close；入口未就绪时停止，不尝试缩放或换其他Close。Done完成后收尾失败，续跑保留原账号中心候选，即使原2FA弹窗已消失也不新建首页绕过退出步骤；不新增实际运行授权。
 
 离线验证使用 .venv-webhook/Scripts/python.exe，主要测试 tests/test_account_creation*.py 及模块边界。所有网页测试拦截网络请求，只使用本地虚构 HTML；注册测试不能实际 Submit 真实账号。结束时更新本模块进度；本机生产保持暂停。
+
+2026-10-23：名称被平台判为通用地名的明确关联校验错误，按generic_location_name无法创建主页结束；支持提交前已禁用按钮的场景，不伪造点击记录。恢复仍核对原姓名、Brand和个人流程完成；生产停止，真实239未重跑/回填。详见模块进度。
+
+2026-10-23运营更新资料规则：未创建环境的pending及仅source_changed核查任务，执行前采用Google最新有效资料；原业务索引尚未发创建请求时同步摘要，保留任务身份，行号移动同步实际行号。已创建/创建不明环境不重建，继续原环境和断点；AccountStore.begin可选指纹条件防并发派发旧资料。此条覆盖早期资料变化一律停止的描述。

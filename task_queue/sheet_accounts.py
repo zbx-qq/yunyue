@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import time
 from datetime import date
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -11,6 +12,13 @@ import requests
 
 class SheetError(RuntimeError):
     pass
+
+
+class SheetReadUnavailable(SheetError):
+    """只读请求的临时网络故障；不能据此执行缓存中的账号资料。"""
+
+
+READ_RETRY_DELAYS = (5, 10, 20)
 
 
 def email_key(email):
@@ -55,13 +63,19 @@ def account_from_row(source, row, *, group_id='0'):
         raise SheetError('邮箱密码无效')
     if not isinstance(name, str) or len(name.split()) != 2:
         raise SheetError('姓名必须包含名和姓两个词')
-    # 用户明确的四段 SOCKS5。split 最大三次，代理密码允许包含冒号。
+    # 两种四段 SOCKS5 均归一为同一配置；原格式密码允许包含冒号。
     if not isinstance(proxy, str):
         raise SheetError('SOCKS5 代理格式无效')
     parts = proxy.split(':', 3)
     if len(parts) != 4:
         raise SheetError('SOCKS5 代理需要主机:端口:用户名:密码')
     host, port, user, secret = parts
+    if not re.fullmatch(r'[0-9]+', port):
+        # 用户名:密码:主机:端口；从右拆保留密码中的冒号。
+        tail = proxy.rsplit(':', 2)
+        if len(tail) == 3 and ':' in tail[0] and re.fullmatch(r'[0-9]+', tail[2]):
+            credentials, host, port = tail
+            user, secret = credentials.split(':', 1)
     if (not host or any(c.isspace() or c in '/@?#' for c in host)
             or not re.fullmatch(r'[0-9]+', port) or not 1 <= int(port) <= 65535
             or bool(user) != bool(secret)):
@@ -90,26 +104,59 @@ class SheetClient:
         self.session = session or requests.Session()
 
     def call(self, action, **data):
+        if action not in ('read', 'read_pending'):
+            # 写入仍由原持久化回填机制处理，网络含糊时不在此重发。
+            return self._call_once(action, **data)
+        for attempt in range(len(READ_RETRY_DELAYS) + 1):
+            try:
+                return self._call_once(action, **data)
+            except SheetReadUnavailable:
+                if attempt == len(READ_RETRY_DELAYS):
+                    raise
+                delay = READ_RETRY_DELAYS[attempt]
+                print(f'Google表格读取暂时失败，{delay}秒后重试 {attempt + 1}/{len(READ_RETRY_DELAYS)}', flush=True)
+                time.sleep(delay)
+
+    def _call_once(self, action, **data):
+        temporary = SheetReadUnavailable if action in ('read', 'read_pending') else SheetError
         try:
             response = self.session.post(self.url, json={'token': self._token, 'action': action, **data},
                                          timeout=(10, 60), allow_redirects=True)
             response.raise_for_status()
             result = response.json()
-        except (requests.RequestException, ValueError):
+        except requests.Timeout:
+            raise temporary('Google 表格请求超时，未确认操作结果') from None
+        except requests.exceptions.SSLError:
+            raise SheetError('Google 表格安全连接验证失败，请检查证书和网络') from None
+        except requests.ConnectionError:
+            raise temporary('Google 表格连接失败，未确认操作结果') from None
+        except requests.HTTPError as error:
+            status = error.response.status_code if error.response is not None else None
+            suffix = str(status) if type(status) is int else '未知'
+            error_type = temporary if type(status) is int and (status in (404, 429) or 500 <= status <= 599) else SheetError
+            raise error_type('Google 表格返回 HTTP ' + suffix + '，未确认操作结果') from None
+        except (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError):
+            raise temporary('Google 表格响应传输中断，未确认操作结果') from None
+        except ValueError:
+            raise temporary('Google 表格返回非JSON内容，请检查网络或Google部署访问权限；未确认操作结果') from None
+        except requests.RequestException:
             raise SheetError('Google 表格请求失败，未确认操作结果') from None
         if not isinstance(result, dict) or result.get('success') is not True:
             # 不输出对方 error 原文，防止异常消息夹带密码/代理资料。
             code = result.get('error_code') if isinstance(result, dict) else None
             known = {'duplicate_email', 'email_not_found', 'number_conflict', 'invalid_number',
                      'unauthorized', 'busy', 'internal', 'unsupported_action',
-                     'invalid_date', 'date_conflict'}
+                     'invalid_date', 'date_conflict', 'invalid_page_result', 'page_result_conflict'}
             raise SheetError('Google 接口拒绝：' + (code if code in known else '请检查部署版本和服务端执行日志'))
         if result.get('apiVersion') != 'v5' or result.get('source') != self.source:
             raise SheetError('Google 接口版本或表格来源不一致')
         return result
 
-    def pending(self, *, group_id='0'):
+    def pending(self, *, group_id='0', through_row=None):
+        if through_row is not None and (type(through_row) is not int or through_row < 2):
+            raise SheetError('指定实际行范围无效')
         records, seen, offset, total = [], set(), 0, None
+        previous_row, reached = 1, False
         while True:
             data = self.call('read_pending', limit=100, offset=offset)
             rows, count, more = data.get('rows'), data.get('total'), data.get('hasMore')
@@ -119,6 +166,14 @@ class SheetClient:
                 raise SheetError('表格分页变化或响应无效，本次未导入')
             total = count
             for row in rows:
+                if through_row is not None:
+                    number = row.get('rowNumber') if isinstance(row, dict) else None
+                    if type(number) is not int or number <= previous_row:
+                        raise SheetError('来源实际行号顺序无效，停止指定范围读取')
+                    previous_row = number
+                    reached |= number >= through_row
+                    if number > through_row:
+                        continue
                 account = account_from_row(self.source, row, group_id=group_id)
                 if account.task_id in seen:
                     raise SheetError('待创建邮箱重复，本次未导入')
@@ -127,15 +182,21 @@ class SheetClient:
             offset += len(rows)
             if offset > total or (more and (not rows or offset >= total)) or (not more and offset != total):
                 raise SheetError('表格分页不完整，本次未导入')
-            if not more:
+            if not more or reached:
                 return records
 
-    def write_result(self, email, number, completed_on):
+    def write_result(self, email, number, completed_on, *, page_creation_result=''):
         number = serial_number(number)
         completed_on = completion_date(completed_on)
-        result = self.call('update', email=email, updates={'adsPowerId': number, 'completed_on': completed_on})
+        if page_creation_result not in ('', '无法创建主页'):
+            raise SheetError('主页创建结果无效')
+        updates = {'adsPowerId': number, 'completed_on': completed_on}
+        if page_creation_result:
+            updates['page_creation_result'] = page_creation_result
+        result = self.call('update', email=email, updates=updates)
         row = result.get('row')
         if (not isinstance(row, dict) or email_key(row.get('email')) != email_key(email)
                 or str(row.get('adsPowerId', '')).strip() != number
-                or row.get('completed_on') != completed_on):
+                or row.get('completed_on') != completed_on
+                or page_creation_result and row.get('page_creation_result') != page_creation_result):
             raise SheetError('编号和完成日期未得到一致回读确认，只能重试回填')

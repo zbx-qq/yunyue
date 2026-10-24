@@ -9,7 +9,7 @@ import time
 import unittest
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,7 +88,7 @@ def interrupted_worker(account, options, database, token, workers, *, on_window_
 
 
 def retry_spawn_worker(account, options, database, token, workers, *, on_window_opened):
-    """真实子进程/通知通道；网页、关闭及20秒等待均以临时事件替代。"""
+    """真实子进程/通知通道；网页、关闭及重试等待均以临时事件替代。"""
     attempts = []
     def event(phase, value):
         with closing(sqlite3.connect(database)) as db, db:
@@ -416,6 +416,24 @@ class BatchTests(unittest.TestCase):
         self.assertNotIn(b'fake-private', self.store.database.read_bytes())
         self.client.close_completed.assert_not_called()
 
+    def test_failure_history_preserves_each_attempt_after_later_success(self):
+        from account_creation.api_diagnostics import attach_diagnostic
+        from account_creation.registration import RegistrationReviewRequired
+        def fail(*args):
+            raise attach_diagnostic(RegistrationReviewRequired('private-password-and-page-text'),
+                                    'remember_locate', 'ui_obscured')
+        self.execute(login=fail)
+        self.execute(login=fail)
+        files = list((self.store.database.parent/'failures').glob('*.jsonl'))
+        self.assertEqual(len(files), 1)
+        history = files[0].read_text(encoding='utf-8')
+        self.assertEqual(len(history.splitlines()), 2)
+        self.assertIn('remember_locate', history)
+        self.assertNotIn('private', history)
+        self.assertEqual(self.execute().outcome, 'completed')
+        self.assertEqual(files[0].read_text(encoding='utf-8'), history)
+        self.assertEqual(self.store.get(self.accounts[0].account)['diagnostic'], '')
+
     def test_missing_or_corrupt_registry_never_reinitializes(self):
         self.prepare()
         self.store.database.unlink()
@@ -437,6 +455,87 @@ class BatchTests(unittest.TestCase):
         self.client.create_profile.assert_called_once()
         self.reserve_mock.assert_called_once()
 
+    def test_required_public_page_must_be_verified_before_close(self):
+        def incomplete(environment, config, options):
+            return SimpleNamespace(environment_id=environment, facebook_home_status='opened',
+                page_creation_required=True, page_creation_status=None, page_id=None, completed_on=None)
+        result = self.execute(login=incomplete)
+        self.assertEqual(result.outcome, 'failed')
+        self.client.close_completed.assert_not_called()
+        self.assertNotEqual(self.store.get(self.accounts[0].account)['outcome'], 'completed')
+
+    def test_public_page_failure_has_own_reason_and_never_closes(self):
+        from account_creation.page_creation import PageCreationReviewRequired
+
+        def fail(*args):
+            raise PageCreationReviewRequired('公共主页结果待核查')
+        result = self.execute(login=fail)
+        self.assertEqual((result.outcome, result.reason), ('failed', 'page_creation'))
+        self.client.close_completed.assert_not_called()
+
+    def test_verified_public_page_date_saved_before_close(self):
+        def success(environment, config, options):
+            return SimpleNamespace(environment_id=environment, facebook_home_status='opened',
+                page_creation_required=True, page_creation_status='verified', page_id='700000000000001',
+                completed_on='2026-10-22')
+
+        def close(environment):
+            self.assertEqual(self.store.get(self.accounts[0].account)['completed_on'], '2026-10-22')
+        self.client.close_completed.side_effect = close
+        self.assertEqual(self.execute(login=success).outcome, 'completed')
+
+    def test_explicit_page_refusal_completes_and_survives_close_retry(self):
+        def refusal(environment, config, options):
+            return SimpleNamespace(environment_id=environment, facebook_home_status='opened',
+                page_creation_required=True, page_creation_status='unavailable', page_id=None,
+                page_creation_restriction='account_too_new', completed_on='2026-10-22')
+        self.client.close_completed.side_effect = [OSError('offline close failure'), None]
+        result = self.execute(login=refusal)
+        self.assertEqual((result.outcome, result.page_creation_result), ('close_pending', '无法创建主页'))
+        result = self.execute(login=MagicMock(side_effect=AssertionError('No business retry')))
+        self.assertEqual((result.outcome, result.page_creation_result, result.completed_on),
+                         ('completed', '无法创建主页', '2026-10-22'))
+        prepared = batch.prepare_account(self.accounts[0], self.options, self.store, self.client)
+        self.assertEqual(prepared.page_creation_result, '无法创建主页')
+        account = self.accounts[0]
+        with self.assertRaises(BatchStateError):
+            self.store.update(account.account, account.fingerprint, page_creation_result='')
+
+    def test_submit_exhaustion_uses_existing_number_date_page_result_and_close_retry(self):
+        def unavailable(environment, config, options):
+            return SimpleNamespace(environment_id=environment,facebook_home_status='opened',
+                page_creation_required=True,page_creation_status='unavailable',page_id=None,
+                page_creation_restriction='step1_unconfirmed_after_retries',completed_on='2026-10-22')
+        self.client.close_completed.side_effect=[OSError('fixture'),None]
+        result=self.execute(login=unavailable)
+        self.assertEqual((result.outcome,result.page_creation_result,result.completed_on),
+                         ('close_pending','无法创建主页','2026-10-22'))
+        result=self.execute(login=MagicMock(side_effect=AssertionError('No business replay')))
+        self.assertEqual((result.outcome,result.page_creation_result),('completed','无法创建主页'))
+
+    def test_final_submit_context_spans_only_one_retry_run(self):
+        from account_creation.page_submit_fallback import _FINAL_ATTEMPT
+        contexts=[]
+        def execute(*args,**kwargs):
+            current=_FINAL_ATTEMPT.get()
+            contexts.append((current['last'],current['budget']))
+            return batch.BatchResult(1,'env1','failed','page_creation')
+        with patch.object(batch,'execute_account',side_effect=execute), \
+                patch.object(batch.time,'sleep') as pause,redirect_stdout(io.StringIO()):
+            batch.execute_with_retries(self.accounts[0],self.options,self.store.database,'fake-token')
+        self.assertEqual([last for last,_ in contexts],[False,False,False,True])
+        self.assertTrue(all(budget is contexts[0][1] for _,budget in contexts))
+        self.assertEqual([call.args[0] for call in pause.call_args_list],[15,15,15])
+        self.assertIsNone(_FINAL_ATTEMPT.get())
+
+    def test_unknown_page_failure_cannot_claim_refusal_completion(self):
+        def invalid(environment, config, options):
+            return SimpleNamespace(environment_id=environment, facebook_home_status='opened',
+                page_creation_required=True, page_creation_status='unavailable', page_id=None,
+                page_creation_restriction='network_error', completed_on='2026-10-22')
+        self.assertEqual(self.execute(login=invalid).outcome, 'failed')
+        self.client.close_completed.assert_not_called()
+
     def test_close_failure_rerun_only_closes_even_if_local_images_gone(self):
         self.client.close_completed.side_effect = [OSError('fake close failure'), None]
         self.assertEqual(self.execute().outcome, 'close_pending')
@@ -456,7 +555,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.execute().environment, result.environment)
         self.client.create_profile.assert_called_once()
 
-    def test_automatic_retries_wait_twenty_seconds_and_resume_same_task_up_to_three_times(self):
+    def test_automatic_retries_wait_ten_seconds_and_resume_same_task_up_to_three_times(self):
         from account_creation.api_diagnostics import ApiDiagnostic, attach_diagnostic
         from account_creation.settings_navigation import SettingsNavigationReviewRequired
         account = self.accounts[0]
@@ -478,7 +577,7 @@ class BatchTests(unittest.TestCase):
         with patch.object(batch, '_login', side_effect=login), patch.object(batch.time, 'sleep', side_effect=pause), redirect_stdout(io.StringIO()) as output:
             result = batch.execute_with_retries(account, self.options, self.store.database, token)
         self.assertEqual(calls, ['env1'] * 4)
-        self.assertEqual(pauses, [20] * 3)
+        self.assertEqual(pauses, [15] * 3)
         self.assertEqual(result.outcome, 'failed')
         self.assertEqual(self.store.get(account.account)['diagnostic'], result.diagnostic)
         self.assertEqual(ApiDiagnostic.decode(result.diagnostic).reason, 'account_mismatch')
@@ -498,7 +597,7 @@ class BatchTests(unittest.TestCase):
             result = batch.execute_with_retries(self.accounts[0], self.options, self.store.database, token)
         self.assertEqual(result.outcome, 'completed')
         self.assertEqual(login.call_count, 2)
-        pause.assert_called_once_with(20)
+        pause.assert_called_once_with(15)
         self.client.close_completed.assert_called_once_with('env1')
         self.client.create_profile.assert_called_once()
 
@@ -511,7 +610,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(result.outcome, 'completed')
         login.assert_called_once()
         self.assertEqual(self.client.close_completed.call_count, 2)
-        pause.assert_called_once_with(20)
+        pause.assert_called_once_with(15)
 
     def test_retry_wait_new_token_supersedes_old_task_without_another_login(self):
         token = self.prepare()
@@ -563,7 +662,7 @@ class BatchTests(unittest.TestCase):
             on_window_opened()
             return SimpleNamespace(environment_id=environment, facebook_home_status='opened')
         def pause(seconds):
-            self.assertEqual(seconds, 20)
+            self.assertEqual(seconds, 15)
             self.assertTrue(next_started.wait(5), 'next task was blocked by failed first window')
         with patch.object(batch, '_login', side_effect=login), patch.object(batch.time, 'sleep', side_effect=pause), \
                 patch.object(batch, 'BatchClient', return_value=FakeCloser()), patch.object(batch, 'BROWSER_START_INTERVAL', .01), \
@@ -588,7 +687,7 @@ class BatchTests(unittest.TestCase):
             for row in (1, 2):
                 events = db.execute('SELECT phase,value FROM retry_events WHERE account_row=? ORDER BY rowid',(row,)).fetchall()
                 self.assertEqual([value for phase, value in events if phase == 'attempt'], [1, 2, 3, 4])
-                self.assertEqual([value for phase, value in events if phase == 'wait'], [20, 20, 20])
+                self.assertEqual([value for phase, value in events if phase == 'wait'], [15, 15, 15])
         self.assertEqual(self.client.create_profile.call_count, 2)
         self.assertEqual(self.reserve_mock.call_count, 2)
 
@@ -775,12 +874,115 @@ class BatchTests(unittest.TestCase):
         self.assertLess(timings[2, 'end'], prepared_at[3])
         self.assertEqual(self.client.create_profile.call_count, 3)
 
-    def test_cli_defaults_to_window_open_cadence_without_worker_cap(self):
+    def simulate_group_dispatch(self, *, workers=None, count=11):
+        from concurrent.futures import Future
+        accounts = batch.parse_accounts(source(count))
+        clock = [1000.0]
+        starts, running, pauses, prepared = [], [], [], []
+        peak = [0]
+        self_test = self
+
+        class Executor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def submit(self, *args):
+                if workers is None:
+                    wrapper, worker, account, options, database, token, sender = args
+                    self_test.assertIs(wrapper, batch._cadenced_worker)
+                    sender.send(clock[0])
+                else:
+                    worker, account, options, database, token, limit = args
+                    self_test.assertEqual(limit, workers)
+                self_test.assertIs(worker, batch.execute_with_retries)
+                future = Future()
+                starts.append((account.row, clock[0]))
+                # The first row stays busy longest (including its retry waits).
+                duration = 180 if (account.row - 1) % 3 == 0 else 100
+                running.append((future, account, clock[0] + duration))
+                peak[0] = max(peak[0], sum(not f.done() for f, _, _ in running))
+                return future
+
+        def advance(pending, **kwargs):
+            clock[0] += .5
+            for future, account, end in running:
+                if not future.done() and clock[0] >= end:
+                    outcome = 'failed' if account.row % 3 == 2 else 'completed'
+                    future.set_result(batch.BatchResult(account.row, f'env{account.row}', outcome))
+
+        def pause(seconds):
+            self.assertEqual(seconds, 10)
+            self.assertTrue(all(f.done() for f, _, _ in running))
+            pauses.append(clock[0])
+            clock[0] += seconds
+
+        def prepare(account, *args):
+            prepared.append((account.row, clock[0]))
+            return 'fake-token'
+
+        with patch.object(batch, 'prepare_account', side_effect=prepare), \
+                patch.object(batch.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(batch.time, 'sleep', side_effect=pause), \
+                patch.object(batch, 'wait', side_effect=advance):
+            results = batch.run_batch(accounts, self.options, workers=workers, store=self.store, client=self.client,
+                                      executor_factory=Executor)
+        self.assertEqual(batch.MAX_ACTIVE_TASKS, 3)
+        self.assertEqual(batch.BATCH_PAUSE_SECONDS, 10)
+        self.assertEqual(peak[0], 3 if workers is None else workers)
+        self.assertEqual(starts, prepared)
+        self.assertEqual([r.row for r in results], list(range(1, count+1)))
+        self.assertEqual(len(pauses), (count-1)//3)
+        for first in range(4, count+1, 3):
+            previous = [end for _, account, end in running if first-3 <= account.row < first]
+            self.assertEqual(dict(starts)[first], max(previous)+10)
+        return starts
+
+    def test_three_task_groups_wait_for_all_final_results_and_ten_second_pause(self):
+        starts = self.simulate_group_dispatch()
+        self.assertEqual(starts, [(1,1000.0),(2,1015.0),(3,1030.0),(4,1190.0),
+                                 (5,1205.0),(6,1220.0),(7,1380.0),(8,1395.0),
+                                 (9,1410.0),(10,1570.0),(11,1585.0)])
+
+    def test_explicit_lower_capacity_cannot_bypass_group_barrier(self):
+        self.simulate_group_dispatch(workers=2)
+
+    def test_preparation_only_results_count_towards_groups_without_final_pause(self):
+        accounts = batch.parse_accounts(source(7))
+        events = []
+        def prepare(account, *args):
+            events.append(account.row)
+            return batch.BatchResult(account.row, None, 'review', 'creation_uncertain')
+        with patch.object(batch, 'prepare_account', side_effect=prepare), \
+                patch.object(batch.time, 'sleep', side_effect=lambda seconds: events.append(('pause',seconds))), \
+                patch.object(batch, '_TaskProcessExecutor') as factory:
+            results = batch.run_batch(accounts, self.options, store=self.store, client=self.client)
+        self.assertEqual(events, [1,2,3,('pause',10),4,5,6,('pause',10),7])
+        factory.return_value.__enter__.return_value.submit.assert_not_called()
+        self.assertEqual(len(results),7)
+
+    def test_explicit_workers_cannot_exceed_three_before_preparation(self):
+        for workers in (4, 5, 6, 7):
+            with self.subTest(workers=workers), patch.object(batch, 'prepare_account') as prepare:
+                with self.assertRaises(batch.BatchInputError):
+                    batch.run_batch(self.accounts, self.options, workers=workers,
+                                    store=self.store, client=self.client)
+                prepare.assert_not_called()
+            with patch.object(batch, 'read_accounts') as read, redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    batch.main(['--file', 'unused.txt', '--workers', str(workers)])
+                read.assert_not_called()
+
+    def test_cli_defaults_to_three_task_groups(self):
         path = self.root / 'input.txt'
         path.write_text(source(), encoding='utf-8')
-        with patch.object(batch, 'BatchStore'), patch.object(batch, 'run_batch', return_value=[]) as run, redirect_stdout(io.StringIO()):
-            batch.main(['--file', str(path), '--rows', '1', '2', '3'])
+        with patch.object(batch, 'BatchStore'), patch.object(batch, 'run_batch', return_value=[]) as run, redirect_stdout(io.StringIO()) as output:
+            batch.main(['--file', str(path), '--rows', '1', '2', '3', '--group-id', '0'])
         self.assertIsNone(run.call_args.kwargs['workers'])
+        self.assertIn('同时执行上限 3', output.getvalue())
+        self.assertIn('每批最多3项，全部结束后等待10秒', output.getvalue())
 
     def test_default_process_death_and_failure_before_open_do_not_block_remaining_tasks(self):
         started = time.monotonic()

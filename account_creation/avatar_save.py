@@ -3,12 +3,14 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, expect
+from account_creation import PAGE_READY_TIMEOUT_MS
 
 from account_creation.avatar_files import AvatarError, AvatarReviewRequired
 from account_creation.avatar_photo import verify_full_profile_picture
 from account_creation.avatar_verification import image_signature, parse_signature, photo_matches_signature, signatures_match
-from account_creation.profile_home import _facebook_page
+from account_creation.profile_home import _facebook_page, profile_is_confirmed
 from account_creation.page_scroll import keep_profile_at_top
+from account_creation.ui_diagnostics import diagnose, ui_checked
 
 
 DIALOG_NAME = 'Choose profile picture'
@@ -28,8 +30,106 @@ SAVE_OUTCOME = r'''() => {
 }'''
 
 
-def avatar_dialog(page):
-    return page.get_by_role('dialog', name=DIALOG_NAME, exact=True)
+def avatar_dialog(page, *, include_hidden=False):
+    return page.get_by_role('dialog', name=DIALOG_NAME, exact=True, include_hidden=include_hidden)
+
+
+def _finish_avatar_cancel(page, *, timeout_ms):
+    """aria-hidden不等于关闭；必要时确认原头像取消产生的Discard Changes。"""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        picker = avatar_dialog(page, include_hidden=True).filter(visible=True)
+        discard = page.get_by_role('dialog', name='Discard Changes', exact=True,
+                                   include_hidden=True).filter(visible=True)
+        if picker.count() == 0 and discard.count() == 0:
+            page._yunyue_avatar_discard_attempted = False
+            page._yunyue_avatar_cancel_close_attempted = False
+            return
+        if discard.count():
+            if (discard.count() != 1 or picker.count() != 1
+                    or page.get_by_role('dialog', include_hidden=True).filter(visible=True).count() != 2
+                    or discard.get_attribute('aria-modal') != 'true'
+                    or discard.get_by_text('Are you sure you want to discard your changes?', exact=True).count() != 1):
+                raise AvatarReviewRequired('头像取消确认窗口未能唯一核对，未放弃其他操作')
+            button = discard.get_by_role('button', name='Discard', exact=True)
+            if button.count() != 1 or not button.is_enabled():
+                raise AvatarReviewRequired('头像Discard按钮未能唯一核对，未继续上传')
+            if not getattr(page, '_yunyue_avatar_discard_attempted', False):
+                page._yunyue_avatar_discard_attempted = True
+                button.click(timeout=max(1, int((deadline-time.monotonic())*1000)))
+        elif picker.count() == 1:
+            control = picker.locator('input[type="file"]')
+            close = picker.get_by_role('button', name='Close', exact=True)
+            idle = (page.get_by_role('dialog', include_hidden=True).filter(visible=True).count() == 1
+                    and picker.get_by_role('button', name='Upload photo', exact=True).count() == 1
+                    and close.count() == 1 and close.is_enabled() and control.count() == 1
+                    and control.evaluate('e=>e.files.length') == 0
+                    and picker.get_by_role('button', name='Save', exact=True).count() == 0
+                    and picker.get_by_role('button', name='Cancel', exact=True).count() == 0
+                    and picker.locator('img,canvas,[role="progressbar"]').filter(visible=True).count() == 0
+                    and picker.get_attribute('aria-busy') != 'true')
+            if idle and not getattr(page, '_yunyue_avatar_cancel_close_attempted', False):
+                page._yunyue_avatar_cancel_close_attempted = True
+                close.click(timeout=max(1, int((deadline-time.monotonic())*1000)))
+        if time.monotonic() >= deadline:
+            raise AvatarReviewRequired('头像取消窗口或Discard确认尚未消失，未记录已取消或重传')
+        page.wait_for_timeout(50)
+
+
+@ui_checked('profile_entry')
+def dismiss_idle_avatar_picker(page, name, reservation, store, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
+    """只关闭本任务尚无文件/预览的选择窗口，不取消未知上传或保存。"""
+    dialog = avatar_dialog(page, include_hidden=True).filter(visible=True)
+    if dialog.count() == 0:
+        return False
+    state = store.state(reservation)
+    if state['status'] not in {'reserved', 'cancelled'}:
+        return False
+    discard = page.get_by_role('dialog', name='Discard Changes', exact=True).filter(visible=True)
+    if discard.count():
+        if (state['status'] != 'cancelled' or state.get('expected_signature') is not None
+                or not profile_is_confirmed(page, name, require_actions=True, include_hidden=True)):
+            raise AvatarReviewRequired('头像取消确认缺少原任务未保存证据，保留窗口')
+        original_url = page.url
+        _finish_avatar_cancel(page, timeout_ms=timeout_ms)
+        if not _same_profile(page, original_url) or not profile_is_confirmed(page, name, require_actions=True):
+            raise AvatarReviewRequired('头像取消确认结束后本人主页未核查通过')
+        return True
+    if (dialog.count() != 1 or page.get_by_role('dialog').filter(visible=True).count() != 1
+            or dialog.get_attribute('aria-modal') != 'true'):
+        raise AvatarReviewRequired('头像选择窗口不唯一或不是模态窗口，未自动关闭')
+    if not profile_is_confirmed(page, name, require_actions=True, include_hidden=True):
+        raise AvatarReviewRequired('头像选择窗口背景与本任务本人主页不符，未关闭')
+    upload = dialog.get_by_role('button', name='Upload photo', exact=True)
+    close = dialog.get_by_role('button', name='Close', exact=True)
+    control = dialog.locator('input[type="file"]')
+    if (upload.count() != 1 or close.count() != 1 or control.count() != 1
+            or not upload.is_enabled() or not close.is_enabled()
+            or dialog.get_by_role('button', name='Save', exact=True).count()
+            or dialog.get_by_role('button', name='Cancel', exact=True).count()
+            or dialog.locator('[role="slider"],img,canvas').filter(visible=True).count()
+            or dialog.locator('[role="progressbar"]').filter(visible=True).count()
+            or dialog.get_attribute('aria-busy') == 'true'
+            or control.evaluate('e => e.files.length') != 0):
+        raise AvatarReviewRequired('头像窗口不是明确空闲的文件选择页，保留窗口和原检查点')
+    original_url = page.url
+    try:
+        if getattr(page, '_yunyue_idle_avatar_close_attempted', False):
+            raise AvatarReviewRequired('前次头像选择窗口关闭尚未确认，未重复点击')
+        page._yunyue_idle_avatar_close_attempted = True
+        close.click(timeout=timeout_ms)
+        dialog.wait_for(state='hidden', timeout=timeout_ms)
+        if not _same_profile(page, original_url):
+            raise AvatarReviewRequired('关闭头像选择窗口后页面已变化，未继续上传')
+        deadline = time.monotonic() + timeout_ms / 1000
+        while not profile_is_confirmed(page, name, require_actions=True):
+            if time.monotonic() >= deadline:
+                raise AvatarReviewRequired('头像选择窗口已关闭，但本人主页尚未核查通过')
+            page.wait_for_timeout(50)
+        return True
+    except (PlaywrightError, AssertionError) as error:
+        raise diagnose(AvatarReviewRequired('头像选择窗口关闭或消失未确认，保留原检查点'),
+                       'profile_entry', source=error, reason='ui_obscured') from None
 
 
 def _same_profile(page, original_url):
@@ -68,6 +168,7 @@ def preview_signature(page, timeout_ms):
     '''))
 
 
+@ui_checked('profile_entry')
 def cancel_failed_upload(page, reservation, store, *, after_save=False, timeout_ms=30000):
     if not _facebook_page(page.url):
         raise AvatarReviewRequired('头像页面已跳转，未自动取消或重传')
@@ -78,7 +179,7 @@ def cancel_failed_upload(page, reservation, store, *, after_save=False, timeout_
     cancel = dialog.get_by_role('button', name='Cancel', exact=True)
     expect(cancel).to_be_enabled(timeout=timeout_ms)
     cancel.click(timeout=timeout_ms)
-    dialog.wait_for(state='hidden', timeout=timeout_ms)
+    _finish_avatar_cancel(page, timeout_ms=timeout_ms)
     store.checkpoint(reservation, 'cancelled', confirmed_failure=after_save)
 
 
@@ -102,7 +203,7 @@ def _wait_matching_avatar(page, expected, original_url, timeout_ms):
 
 
 @keep_profile_at_top(AvatarReviewRequired)
-def verify_saved_avatar(page, expected, original_url, *, timeout_ms=30000):
+def verify_saved_avatar(page, expected, original_url, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
     """只读核查及刷新；不点击 Save，也不凭 URL 或弹窗关闭宣称成功。"""
     parse_signature(expected)
     avatar_dialog(page).wait_for(state='hidden', timeout=timeout_ms)
@@ -120,7 +221,7 @@ def verify_saved_avatar(page, expected, original_url, *, timeout_ms=30000):
 
 
 @keep_profile_at_top(AvatarReviewRequired)
-def save_preview_and_verify(page, reservation, store, original_url, *, timeout_ms=30000, verify_source=False):
+def save_preview_and_verify(page, reservation, store, original_url, *, timeout_ms=PAGE_READY_TIMEOUT_MS, verify_source=False):
     """返回 saved 或明确的 failed；保存请求含糊时只核查，不重复点击。"""
     expected = preview_signature(page, timeout_ms)
     if verify_source and not photo_matches_signature(expected, store.payload(reservation)['buffer']):

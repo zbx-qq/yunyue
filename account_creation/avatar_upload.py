@@ -1,15 +1,16 @@
 """本人主页头像上传、单次保存、核查与有界同图重传。"""
 import argparse
 
-from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, expect, sync_playwright
 
 from account_creation import profiles
-from account_creation.browser_permissions import allow_facebook_notifications
+from account_creation import PAGE_READY_TIMEOUT_MS
+from account_creation.browser_permissions import allow_facebook_notifications, ensure_facebook_notifications_ready
 from account_creation.avatar_files import (
     AvatarError, AvatarReviewRequired, AvatarStore, DEFAULT_AVATAR_DIRECTORY,
     MAX_UPLOAD_ATTEMPTS,
 )
-from account_creation.avatar_save import avatar_dialog, cancel_failed_upload, save_preview_and_verify, verify_saved_avatar
+from account_creation.avatar_save import avatar_dialog, cancel_failed_upload, save_preview_and_verify, verify_saved_avatar, EXPLICIT_FAILURE
 from account_creation.profile_home import _facebook_page, open_own_profile
 from account_creation.page_scroll import keep_profile_at_top
 from account_creation.registration import RegistrationReviewRequired
@@ -36,7 +37,7 @@ PREVIEW_READY = r'''() => {
 
 
 @keep_profile_at_top(AvatarReviewRequired)
-def upload_profile_picture(page, reservation, store, *, timeout_ms=30000):
+def upload_profile_picture(page, reservation, store, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
     """文件来自持久化分配；只发送一次文件选择，确认预览后返回。"""
     payload = store.payload(reservation)  # 在网页操作前重新验证原图，避免中途换图。
     started = False
@@ -110,6 +111,7 @@ def upload_avatar_in_environment(environment_id, config=None, *, directory=DEFAU
                     page = bounded_browser_call(browser.contexts[0], 'new_page', timeout=10)
                     bounded_browser_call(page, 'bring_to_front', timeout=5)
                     page.goto('https://www.facebook.com/', wait_until='domcontentloaded', timeout=30000)
+                    ensure_facebook_notifications_ready(page)
                     open_own_profile(page, name)
                     return upload_and_save_profile_picture(page, reservation, store)
                 except PlaywrightError:
@@ -119,7 +121,7 @@ def upload_avatar_in_environment(environment_id, config=None, *, directory=DEFAU
 
 
 @keep_profile_at_top(AvatarReviewRequired)
-def upload_and_save_profile_picture(page, reservation, store, *, timeout_ms=30000):
+def upload_and_save_profile_picture(page, reservation, store, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
     """失败后 Cancel 并重传同图；首次加两次重传的预算跨进程保存。"""
     store.payload(reservation)
     original_url = page.url
@@ -132,7 +134,14 @@ def upload_and_save_profile_picture(page, reservation, store, *, timeout_ms=3000
             except AvatarError:
                 raise AvatarReviewRequired('头像核查已通过，但保存记录写入失败；不会再次保存') from None
             return 'saved'
-        if state['status'] == 'preview_ready' and avatar_dialog(page).filter(visible=True).count():
+        if state['status'] in {'uploading', 'preview_ready'} and avatar_dialog(page).filter(visible=True).count():
+            if state['status'] == 'uploading':
+                # 已发送的文件选择在途：只等原预览，即使次数已到上限也不丢弃原结果。
+                try:
+                    page.wait_for_function(PREVIEW_READY, timeout=timeout_ms)
+                except PlaywrightTimeout:
+                    raise AvatarReviewRequired('原头像上传预览仍未就绪，保留在途记录，不取消或重新选择文件') from None
+                store.checkpoint(reservation, 'preview_ready')
             if not page.evaluate(PREVIEW_READY):
                 raise AvatarReviewRequired('现有头像预览尚未就绪，未保存或重新上传')
             result = save_preview_and_verify(page, reservation, store, original_url,
@@ -149,6 +158,22 @@ def upload_and_save_profile_picture(page, reservation, store, *, timeout_ms=3000
                 state = store.state(reservation)
                 if state['attempts'] == before or state['status'] not in {'uploading', 'preview_ready'}:
                     raise
+                # 临界超时后先再读原上传结果，避免将刚就绪的预览取消掉。
+                if page.url == original_url and not page.evaluate(EXPLICIT_FAILURE):
+                    try:
+                        page.wait_for_function(PREVIEW_READY, timeout=min(timeout_ms, 15000))
+                    except PlaywrightTimeout:
+                        pass
+                    else:
+                        if state['status'] == 'uploading':
+                            store.checkpoint(reservation, 'preview_ready')
+                        result = save_preview_and_verify(page, reservation, store, original_url,
+                                                         timeout_ms=timeout_ms, verify_source=True)
+                        if result == 'saved':
+                            return result
+                        cancel_failed_upload(page, reservation, store, after_save=True, timeout_ms=timeout_ms)
+                        state = store.state(reservation)
+                        continue
                 cancel_failed_upload(page, reservation, store, timeout_ms=timeout_ms)
             else:
                 result = save_preview_and_verify(page, reservation, store, original_url, timeout_ms=timeout_ms)

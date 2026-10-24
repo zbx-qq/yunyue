@@ -1,7 +1,14 @@
-"""在当前环境上下文中仅允许Facebook通知，不改变其他权限或页面代码。"""
+"""仅允许当前环境Facebook通知，确认原生请求和网页遮罩均已结束。"""
+import time
+from urllib.parse import urlsplit
+
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
+from account_creation import PAGE_READY_TIMEOUT_MS
 from account_creation.registration import RegistrationReviewRequired
+from account_creation.notification_native import NativeNotificationError, NativeNotificationGuard
+from account_creation.ui_diagnostics import diagnose
+from account_creation.two_factor_dom import active_elements
 from shared.browser_control import bounded_browser_call
 
 
@@ -151,3 +158,101 @@ def allow_facebook_notifications(context):
                 bounded_browser_call(anchor, 'close', timeout=3)
             except PlaywrightError:
                 pass
+
+
+NOTIFICATION_COPY = 'To allow or block browser notifications from Facebook, go to your browser settings.'
+
+
+def _native_guard(context):
+    guard = vars(context).get('_yunyue_native_notification_guard')
+    if guard is not None:
+        return guard
+    session = vars(context).get('_yunyue_notification_permissions_session')
+    if session is None or context.browser is None or len(context.browser.contexts) != 1:
+        raise NativeNotificationError('notification_browser')
+    data = bounded_browser_call(session, 'send', 'SystemInfo.getProcessInfo', timeout=5)
+    ids = [item.get('id') for item in data.get('processInfo', []) if item.get('type') == 'browser']
+    if len(ids) != 1 or type(ids[0]) not in (int, float) or not float(ids[0]).is_integer() or ids[0] <= 0:
+        raise NativeNotificationError('notification_browser')
+    guard = NativeNotificationGuard(int(ids[0]))
+    context._yunyue_native_notification_guard = guard
+    return guard
+
+
+def ensure_facebook_notifications_ready(page, *, timeout_ms=PAGE_READY_TIMEOUT_MS, native=None):
+    """原生Allow最多一次；仅关闭准确通知遮罩，全部回读通过后才允许后续业务。"""
+    stage = 'notification_native'
+    try:
+        parsed = urlsplit(page.url)
+        origin = f'{parsed.scheme}://{parsed.netloc}'
+        if origin not in FACEBOOK_ORIGINS:
+            raise NativeNotificationError('notification_native_mismatch')
+        guard = native if native is not None else _native_guard(page.context)
+        deadline = time.monotonic() + timeout_ms / 1000
+        native_sent = False
+        close_sent = False
+        saw_overlay = False
+        while True:
+            stage = 'notification_native'
+            if f'{urlsplit(page.url).scheme}://{urlsplit(page.url).netloc}' != origin:
+                raise NativeNotificationError('notification_native_mismatch')
+            prompts = guard.snapshot()
+            if prompts and not native_sent:
+                native_sent = True
+                guard.allow(prompts[0])
+                prompts = guard.snapshot()
+            stage = 'notification_permission'
+            permission = bounded_browser_call(page, 'evaluate',
+                                             "() => typeof Notification === 'undefined' ? null : Notification.permission", timeout=5)
+            stage = 'notification_overlay'
+            mask = active_elements(page.get_by_role('alertdialog', name='Push notifications request', exact=True))
+            alerts = active_elements(page.get_by_role('alertdialog'))
+            for index in range(alerts.count()):
+                label = alerts.nth(index).get_attribute('aria-label') or ''
+                if ('notification' in label.casefold() or '通知' in label) and label != 'Push notifications request':
+                    raise NativeNotificationError('notification_overlay_mismatch')
+            if mask.count() > 1:
+                raise NativeNotificationError('notification_overlay_mismatch')
+            saw_overlay = saw_overlay or mask.count() > 0
+            overlay_unready = False
+            if not prompts and permission == 'granted' and mask.count() == 1 and not close_sent:
+                close = active_elements(mask.get_by_role('button', name='Close', exact=True))
+                copy_count = mask.get_by_text(NOTIFICATION_COPY, exact=True).count()
+                close_count = close.count()
+                if mask.get_attribute('aria-modal') != 'true' or copy_count > 1 or close_count > 1:
+                    raise NativeNotificationError('notification_overlay_mismatch')
+                overlay_unready = copy_count != 1 or close_count != 1 or not close.is_enabled()
+                if not overlay_unready:
+                    close_sent = True
+                    close.click(timeout=max(1, min(5000, int((deadline-time.monotonic())*1000))))
+            clear = bounded_browser_call(page, 'evaluate', '''() => {
+                const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+                const markers = [...document.querySelectorAll('[role="main"],main,[role="dialog"][aria-modal="true"]')]
+                    .filter(visible).filter(e=>!e.closest('[aria-hidden="true"],[inert]'));
+                if (!markers.length) return false;
+                return markers.some(e => {
+                    const r=e.getBoundingClientRect();
+                    const x=Math.max(0,Math.min(innerWidth-1,r.left+r.width/2));
+                    const y=Math.max(0,Math.min(innerHeight-1,r.top+Math.min(r.height/2,100)));
+                    const top=document.elementFromPoint(x,y);
+                    return top && (e===top || e.contains(top));
+                });
+            }''', timeout=5)
+            if not prompts and permission == 'granted' and mask.count() == 0 and (clear or not saw_overlay):
+                prompts = guard.snapshot()
+                if not prompts:
+                    return 'ready'
+            if time.monotonic() >= deadline:
+                stage = ('notification_native' if prompts else 'notification_permission'
+                         if permission != 'granted' else 'notification_overlay')
+                reason = ('notification_native_pending' if prompts else 'notification_not_granted'
+                          if permission != 'granted' else 'notification_overlay_mismatch' if overlay_unready
+                          else 'notification_overlay_pending')
+                raise NativeNotificationError(reason)
+            page.wait_for_timeout(min(100, max(1, (deadline-time.monotonic())*1000)))
+    except NativeNotificationError as error:
+        raise diagnose(NotificationPermissionError('通知请求或遮罩未能确认结束，未继续后续业务'),
+                       stage, reason=error.reason) from None
+    except Exception as error:
+        raise diagnose(NotificationPermissionError('通知处理结果未能确认，保留页面和原进度'),
+                       stage, source=error) from None

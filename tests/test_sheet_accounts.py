@@ -1,8 +1,9 @@
 import unittest
+import requests
 import shutil
 import subprocess
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from task_queue.sheet_accounts import SheetClient, SheetError, account_from_row, serial_number, completion_date
 
@@ -47,6 +48,22 @@ class SheetTests(unittest.TestCase):
         self.assertEqual(account_from_row(SOURCE, candidate(proxy='proxy.invalid:80:u:a:b')).config['proxy']['password'], 'a:b')
         self.assertEqual(account_from_row(SOURCE, candidate(proxy='proxy.invalid:80::')).config['proxy']['username'], '')
 
+    def test_credentials_first_proxy_matches_original_format_and_keeps_password_colons(self):
+        first=account_from_row(SOURCE,candidate(proxy='fixture-user:fixture-proxy-secret:proxy.invalid:443'))
+        original=account_from_row(SOURCE,candidate())
+        self.assertEqual(first.config,original.config)
+        self.assertEqual(first.fingerprint,original.fingerprint)
+        colon=account_from_row(SOURCE,candidate(proxy='fixture-user:secret:with:colons:proxy.invalid:6616'))
+        self.assertEqual(colon.config['proxy'],{'host':'proxy.invalid','port':6616,
+            'username':'fixture-user','password':'secret:with:colons'})
+
+    def test_invalid_credentials_first_proxy_stays_invalid_without_echo(self):
+        for proxy in ('user:private:host:0','user:private:host:65536','user:private:bad host:6616',
+                      'user:private:host:bad-port','user::host:6616',':private:host:6616'):
+            with self.assertRaises(SheetError) as raised:
+                account_from_row(SOURCE,candidate(proxy=proxy))
+            self.assertNotIn('private',str(raised.exception))
+
     def test_invalid_proxy_and_fields_are_rejected_without_echo(self):
         for values in ({'proxy': 'socks5://user:private@host:80'}, {'proxy': 'host:0:u:p'},
                        {'proxy': 'host:443:u:'}, {'proxy': 'host:x:u:p'}, {'name': 'One'},
@@ -76,6 +93,28 @@ class SheetTests(unittest.TestCase):
         with self.assertRaises(SheetError) as error:
             client.pending()
         self.assertNotIn('fixture-mail-secret', str(error.exception))
+
+    @patch('task_queue.sheet_accounts.time.sleep')
+    def test_read_transport_failures_retry_without_leaking_details(self, sleep):
+        for error, text in ((requests.Timeout('private-token'), '超时'),
+                            (requests.ConnectionError('private-token'), '连接失败')):
+            client, session = self.client([])
+            session.post.side_effect = error
+            with self.assertRaisesRegex(SheetError, text) as raised:
+                client.call('read_pending', limit=100, offset=0)
+            self.assertNotIn('private-token', str(raised.exception))
+            self.assertEqual(session.post.call_count, 4)
+        client, session = self.client([])
+        response = requests.Response()
+        response.status_code = 503
+        session.post.side_effect = requests.HTTPError('private-token', response=response)
+        with self.assertRaisesRegex(SheetError, 'HTTP 503'):
+            client.call('read')
+        client, session = self.client([])
+        session.post.side_effect = None
+        session.post.return_value.json.side_effect = ValueError('private-token')
+        with self.assertRaisesRegex(SheetError, '非JSON'):
+            client.call('read')
 
     def test_old_version_or_wrong_source_is_rejected(self):
         for value in ({'apiVersion': 'v4'}, {'source': 'other/Sheet1'}):
@@ -114,6 +153,19 @@ class SheetTests(unittest.TestCase):
                     'https://script.google.com/macros/s/a/dev'):
             with self.assertRaises(SheetError):
                 SheetClient(url, 'fixture-token', 'fixture-sheet')
+
+    def test_page_result_must_be_echoed_and_status_is_never_sent(self):
+        for echo in (None, '无法创建主页'):
+            client, session = self.client([self.page([], row={'email': 'one@example.invalid',
+                'adsPowerId': '2058', 'completed_on': '2026-10-19', 'page_creation_result': echo})])
+            if echo is None:
+                with self.assertRaises(SheetError):
+                    client.write_result('one@example.invalid', '2058', '2026-10-19', page_creation_result='无法创建主页')
+            else:
+                client.write_result('one@example.invalid', '2058', '2026-10-19', page_creation_result='无法创建主页')
+            updates = session.post.call_args.kwargs['json']['updates']
+            self.assertEqual(updates, {'adsPowerId': '2058', 'completed_on': '2026-10-19',
+                                       'page_creation_result': '无法创建主页'})
 
     @unittest.skipUnless(shutil.which('node'), 'Node required for offline Apps Script checks')
     def test_apps_script_with_isolated_google_services(self):

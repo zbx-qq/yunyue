@@ -5,7 +5,10 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, expect
 
+from account_creation import PAGE_READY_TIMEOUT_MS
 from account_creation.registration import RegistrationReviewRequired
+from account_creation.ui_diagnostics import diagnose, ui_checked
+from account_creation.profile_navigation import profile_button, own_profile_links, valid_own_profile_link, shortcuts_profile_links
 
 
 def _facebook_page(url):
@@ -55,34 +58,39 @@ def profile_is_confirmed(page, full_name, *, require_actions=False, include_hidd
     return False
 
 
-def open_own_profile(page, full_name, *, timeout_ms=30000):
+@ui_checked('profile_entry')
+def open_own_profile(page, full_name, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
     """核对菜单姓名后点击一次 /me/，等待同名主页证据。"""
     if not isinstance(full_name, str) or not full_name.strip():
         raise RegistrationReviewRequired('缺少主页核对姓名，请查看保留页面')
+    stage = 'profile_entry'
     try:
-        avatar = page.get_by_role('button', name='Your profile', exact=True)
+        avatar = profile_button(page)
         avatar.wait_for(state='visible', timeout=timeout_ms)
         if not _facebook_page(page.url):
             raise RegistrationReviewRequired('当前不是预期 Facebook 页面，未点击头像')
         if avatar.count() != 1 or avatar.get_attribute('aria-expanded') not in {'true', 'false'}:
             raise RegistrationReviewRequired('头像菜单状态不明确，请查看保留页面')
-        if avatar.get_attribute('aria-expanded') == 'false':
-            avatar.click(timeout=timeout_ms)
-        expect(avatar).to_have_attribute('aria-expanded', 'true', timeout=timeout_ms)
-        links = page.locator(
-            'a[href="/me/"]:visible, a[href="https://www.facebook.com/me/"]:visible, '
-            'a[href="https://facebook.com/me/"]:visible')
+        links = shortcuts_profile_links(page)
+        if links.count() == 0:
+            if avatar.get_attribute('aria-expanded') == 'false':
+                avatar.click(timeout=timeout_ms)
+            expect(avatar).to_have_attribute('aria-expanded', 'true', timeout=timeout_ms)
+            links = own_profile_links(page)
         links.first.wait_for(state='visible', timeout=timeout_ms)
-        if links.count() != 1 or _name(links.inner_text()) != _name(full_name):
+        if (links.count() != 1 or _name(links.inner_text()) != _name(full_name)
+                or not valid_own_profile_link(page, links)):
             raise RegistrationReviewRequired('头像菜单中的姓名不匹配或入口不唯一，未进入主页')
         if not _facebook_page(page.url):
             raise RegistrationReviewRequired('菜单页面已变化，未进入主页')
         links.click(timeout=timeout_ms)
+        stage = 'profile_identity'
         # 姓名可能是标题，也可能是头像页头内的普通 span/按钮。
         deadline = time.monotonic() + timeout_ms / 1000
         while not profile_is_confirmed(page, full_name):
             if time.monotonic() >= deadline:
-                raise RegistrationReviewRequired('已点击本人主页入口，但姓名标题或头像页头未能核对；不会重复 Submit')
+                raise diagnose(RegistrationReviewRequired('已点击本人主页入口，但姓名标题或头像页头未能核对；不会重复 Submit'),
+                               stage, reason='ui_timeout')
             page.wait_for_timeout(50)
         if not _facebook_page(page.url):
             raise RegistrationReviewRequired('主页跳转到了其他网站，请查看保留页面')
@@ -91,5 +99,6 @@ def open_own_profile(page, full_name, *, timeout_ms=30000):
                     '/chinabusinesses/userprofile'} or path.startswith(('/checkpoint/', '/challenge/', '/login/')):
             raise RegistrationReviewRequired('尚未确认进入个人主页，请查看保留页面')
         return 'opened'
-    except (PlaywrightError, AssertionError):
-        raise RegistrationReviewRequired('提交后的头像菜单或个人主页未能确认，请查看保留页面；不会重复 Submit') from None
+    except (PlaywrightError, AssertionError, ValueError) as error:
+        raise diagnose(RegistrationReviewRequired('提交后的头像菜单或个人主页未能确认，请查看保留页面；不会重复 Submit'),
+                       stage, source=error) from None

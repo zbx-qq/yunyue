@@ -7,7 +7,7 @@ from urllib.parse import urljoin, urlsplit
 from playwright.sync_api import Error as PlaywrightError, expect
 
 from account_creation.profile_home import _facebook_page, profile_is_confirmed
-from account_creation.avatar_save import avatar_dialog
+from account_creation.avatar_save import avatar_dialog, dismiss_idle_avatar_picker
 from account_creation.cover_files import CoverReviewRequired
 from account_creation.profile_remark import AdsPowerRemarkClient, ProfileRemarkReviewRequired
 from account_creation.api_diagnostics import at_stage, attach_diagnostic
@@ -26,6 +26,11 @@ from account_creation.return_home import ReturnHomeReviewRequired
 from account_creation.remember_password import accept_remember_password
 from account_creation.totp_reauth import TITLE as REAUTH_TITLE, TotpReauthReviewRequired, confirm_totp_reauth
 from shared.browser_control import bounded_browser_call
+from account_creation.ui_diagnostics import diagnose, ui_checked, ui_step
+from account_creation import PAGE_READY_TIMEOUT_MS
+from account_creation.browser_permissions import ensure_facebook_notifications_ready
+from account_creation.page_workflow import run_page_creation
+from account_creation.profile_navigation import profile_button, own_profile_links, shortcuts_profile_links, valid_own_profile_link
 
 
 def _name_pattern(name, platform=False):
@@ -124,7 +129,7 @@ def recover_page(context, name, *, need_center=False, pending_entry=False, retur
     if facebook:
         return facebook[0]
     page = bounded_browser_call(context, 'new_page', timeout=10)
-    page.goto('https://www.facebook.com/', wait_until='domcontentloaded', timeout=30000)
+    page.goto('https://www.facebook.com/', wait_until='domcontentloaded', timeout=PAGE_READY_TIMEOUT_MS)
     return page
 
 
@@ -147,7 +152,8 @@ class Workflow:
             self.name = normalize_current_profile_name(current_profile_name)
             if registration.record['status'] not in {'submitting', 'submitted_needs_review', 'profile_home_opened'}:
                 raise RegistrationReviewRequired('当前页面姓名参数仅用于已有注册提交记录的续跑，未开始新注册')
-        self.state = state if state is not None else WorkflowState(environment_id, registration.record['identity'])
+        self.state = state if state is not None else WorkflowState(
+            environment_id, registration.record['identity'], require_page_creation=True)
         self.api_options = {'base_url': base_url, 'api_key': api_key}
         self.key = None
         self.images_prepared = False
@@ -198,6 +204,14 @@ class Workflow:
         page = recover_page(context, self.name, pending_entry=self.state.status('entry') == 'attempting',
                             returning_home=self.state.status('done') == 'done' and self.state.status('home') != 'done',
                             pending_next=self.state.status('next') == 'attempting')
+        # A restarted browser may restore the home page rather than the profile/settings page.
+        # Only non-submitting navigation is reconstructed, after checking this account first.
+        from account_creation.recovery import is_reopening
+        if (is_reopening() and self.state.status('profile') == 'done'
+                and self.state.status('entry') is None and _facebook_page(page.url)
+                and not _settings_url(page.url)
+                and self.state.status('avatar') != 'attempting' and self.state.status('cover') != 'attempting'):
+            confirm_profile(page, self.name, self.op)
         if _facebook_page(page.url):
             self._remember_password(page)
         if _center_url(page.url):
@@ -210,13 +224,16 @@ class Workflow:
                 raise RegistrationReviewRequired('注册或图片核查记录不足，不能跳过前序步骤从设置页恢复')
             _confirm_settings_account(page, self.name)
         elif self.state.status('done') not in ('attempting', 'done') and self.state.status('home') != 'done':
+            if (self.state.status('profile') == 'done'
+                    and self.state.status('avatar') == 'attempting' and self.avatar is not None):
+                dismiss_idle_avatar_picker(page, self.name, self.avatar, self.avatar_store)
             # 已确认主页上的已知未保存预览可能将背景标为aria-hidden。
             # 只有持久化步骤与图片预览状态一致时才核对其背景，后续还会对比原分配图片。
             preview = avatar_dialog(page).filter(visible=True)
             paused_avatar = (self.state.status('profile') == 'done'
                              and self.state.status('avatar') == 'attempting'
                              and self.avatar is not None
-                             and self.avatar_store.state(self.avatar)['status'] == 'preview_ready'
+                             and self.avatar_store.state(self.avatar)['status'] in {'uploading', 'preview_ready'}
                              and preview.count() == 1 and preview.get_attribute('aria-modal') == 'true')
             if not (paused_avatar and profile_is_confirmed(page, self.name, require_actions=True, include_hidden=True)):
                 confirm_profile(page, self.name, self.op)
@@ -226,6 +243,7 @@ class Workflow:
         return page
 
     def _remember_password(self, page, *, wait_for_profile=False):
+        ensure_facebook_notifications_ready(page)
         return accept_remember_password(
             page, self.name, status=self.state.optional_status('remember_password'),
             checkpoint=lambda status: self.state.mark_optional('remember_password', status),
@@ -382,10 +400,20 @@ class Workflow:
     def run(self, context, *, login, target_business=None):
         try:
             return self._run_flow(context, login=login, target_business=target_business)
-        except (AssertionError, PlaywrightError):
-            raise RegistrationReviewRequired('续跑页面或操作结果未能核查，进度已保留；不会重复注册或重发不明提交') from None
+        except (AssertionError, PlaywrightError) as error:
+            raise diagnose(RegistrationReviewRequired('续跑页面或操作结果未能核查，进度已保留；不会重复注册或重发不明提交'),
+                           'workflow', source=error) from None
 
     def _run_flow(self, context, *, login, target_business=None):
+        # 主页创建期间不能再用个人主页/2FA恢复器猜页面，也不能重开邀请或读取图片。
+        if self.state.status('home') == 'done' and self.state.record['page_required']:
+            if self.state.page_status('verify') == 'done' or self.state.record['page_creation']['restriction']:
+                return self.result('resumed')
+            pages = [p for p in context.pages if not p.is_closed() and _facebook_page(p.url)
+                     and urlsplit(p.url).path.rstrip('/') in ('', '/pages/creation', '/profile.php')]
+            if len(pages) != 1:
+                raise RegistrationReviewRequired('未找到唯一公共主页待恢复页面，未新建或重开创建入口')
+            return self._finish_page(pages[0], 'resumed')
         fresh = self.fresh_registration()
         self.prepare_images()
         if fresh:
@@ -509,34 +537,50 @@ class Workflow:
             self.state.mark('done')
         return self._finish(page, status, settings_page=settings_page)
 
-    def _confirm_home(self, page):
+    @ui_checked('home_url')
+    def _confirm_home(self, page, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
         if not _facebook_page(page.url) or urlsplit(page.url).path != '/':
             raise RegistrationReviewRequired('任务已完成，但当前不是首页；未重新执行业务')
-        expect(page.get_by_role('main').filter(visible=True)).to_have_count(1)
-        expect(page.get_by_role('link', name='Home', exact=True).filter(visible=True)).to_have_count(1)
+        with ui_step('home_main'):
+            expect(page.get_by_role('main').filter(visible=True)).to_have_count(1, timeout=timeout_ms)
+        with ui_step('home_entry'):
+            expect(page.get_by_role('link', name='Home', exact=True).filter(visible=True)).to_have_count(1, timeout=timeout_ms)
         # 经本人菜单再核对账号；只打开菜单，不再上传或注册。
-        avatar = page.get_by_role('button', name='Your profile', exact=True).filter(visible=True)
-        expect(avatar).to_have_count(1)
-        if avatar.get_attribute('aria-expanded') == 'false':
-            avatar.click()
-        expect(page.locator('a[href="/me/"]:visible').filter(has_text=_name_pattern(self.name))).to_have_count(1)
+        avatar = profile_button(page)
+        with ui_step('home_avatar'):
+            expect(avatar).to_have_count(1, timeout=timeout_ms)
+        with ui_step('home_identity'):
+            identity = shortcuts_profile_links(page)
+            if identity.count() == 0:
+                if avatar.get_attribute('aria-expanded') == 'false':
+                    avatar.click(timeout=timeout_ms)
+                expect(avatar).to_have_attribute('aria-expanded', 'true', timeout=timeout_ms)
+                identity = own_profile_links(page)
+            expect(identity).to_have_count(1, timeout=timeout_ms)
+            expect(identity).to_have_text(_name_pattern(self.name), timeout=timeout_ms)
+            if not valid_own_profile_link(page, identity):
+                raise RegistrationReviewRequired('首页本人入口地址不符，未确认完成')
 
+    @ui_checked('home_back')
     def _finish(self, page, status, settings_page=None):
         if not self.state.status('done'):
             raise RegistrationReviewRequired('缺少2FA成功核查记录，未返回首页')
         if _facebook_page(page.url):
             # Back已送达后的跨进程恢复：不再次退出账号中心。
             if _settings_url(page.url):
-                _confirm_settings(page, 30000)
-                link = page.get_by_role('link', name='Home', exact=True).filter(visible=True)
-                expect(link).to_have_count(1)
-                target = urljoin(page.url, link.get_attribute('href') or '')
-                if not _facebook_page(target) or urlsplit(target).path != '/' or link.get_attribute('target') not in (None, '', '_self'):
-                    raise RegistrationReviewRequired('Home目标异常，未点击')
-                self.state.mark('done')
-                self.state.mark('home', 'attempting')
-                link.click(timeout=30000)
-                page.wait_for_url(lambda u: _facebook_page(u) and urlsplit(u).path == '/', timeout=30000)
+                _confirm_settings(page, PAGE_READY_TIMEOUT_MS)
+                with ui_step('home_entry'):
+                    link = page.get_by_role('link', name='Home', exact=True).filter(visible=True)
+                    expect(link).to_have_count(1, timeout=PAGE_READY_TIMEOUT_MS)
+                    target = urljoin(page.url, link.get_attribute('href') or '')
+                    if not _facebook_page(target) or urlsplit(target).path != '/' or link.get_attribute('target') not in (None, '', '_self'):
+                        raise RegistrationReviewRequired('Home目标异常，未点击')
+                    self.state.mark('done')
+                    self.state.mark('home', 'attempting')
+                    link.click(timeout=PAGE_READY_TIMEOUT_MS)
+                with ui_step('home_url'):
+                    page.wait_for_url(lambda u: _facebook_page(u) and urlsplit(u).path == '/',
+                                      wait_until='domcontentloaded', timeout=PAGE_READY_TIMEOUT_MS)
             self._remember_password(page)
             self._confirm_home(page)
             self.state.mark('done')
@@ -548,13 +592,26 @@ class Workflow:
             self.state.mark('home', 'attempting')
             target = self.op.return_to_facebook_home(page, settings_page=settings_page)
             self._remember_password(target)
+            page = target
         self.state.mark('home')
+        return self._finish_page(page, status)
+
+    def _finish_page(self, page, status):
+        if self.state.record['page_required']:
+            run_page_creation(page, self.name, self.state)
         return self.result(status)
 
     def result(self, status):
+        restriction = self.state.record['page_creation']['restriction']
+        if self.state.record['page_required'] and self.state.page_status('verify') != 'done' and not restriction:
+            raise RegistrationReviewRequired('公共主页尚未完成核查，不能返回完整成功结果')
         return self.op.WebmailLoginResult(
             self.environment_id, status, 'opened', 'submitted_needs_review', 'opened',
             'saved', 'saved', 'opened', 'clicked', 'clicked',
             'not_required' if self.state.status('password') == 'skipped' else 'clicked', 'clicked',
             'read', self.key, 'verified', 'filled', 'clicked', 'clicked', 'opened',
-            completed_on=self.state.record.get('completed_on'))
+            completed_on=self.state.record.get('completed_on'),
+            page_creation_status=('unavailable' if restriction else 'verified') if self.state.record['page_required'] else None,
+            page_creation_restriction=restriction,
+            page_id=self.state.record['page_creation']['page_id'],
+            page_creation_required=self.state.record['page_required'])

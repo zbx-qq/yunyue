@@ -290,6 +290,36 @@ class AvatarSavePageTests(unittest.TestCase):
         self.assertEqual(self.run_flow(), 'saved')
         self.assertEqual(self.counts(), [2, 2, 1])
 
+    def test_late_ready_preview_is_verified_and_saved_without_cancel_or_reupload(self):
+        self.start()
+        original = upload.upload_profile_picture
+        def late_ready(*args, **kwargs):
+            original(*args, **kwargs)
+            raise files.AvatarReviewRequired('synthetic timeout after preview becomes ready')
+        with patch.object(upload, 'upload_profile_picture', side_effect=late_ready):
+            self.assertEqual(self.run_flow(), 'saved')
+        self.assertEqual(self.counts(), [1, 1, 0])
+        self.assertEqual(self.store.state(self.reservation)['attempts'], 1)
+
+    def test_last_inflight_upload_is_recovered_without_resetting_budget_or_reuploading(self):
+        self.start()
+        for _ in range(2):
+            self.store.checkpoint(self.reservation, 'uploading')
+            self.store.checkpoint(self.reservation, 'cancelled')
+        checkpoint = self.store.checkpoint
+        def interrupt_preview_record(reservation, status, **kwargs):
+            if status == 'preview_ready':
+                raise files.AvatarReviewRequired('synthetic lost preview checkpoint')
+            return checkpoint(reservation, status, **kwargs)
+        with patch.object(self.store, 'checkpoint', side_effect=interrupt_preview_record):
+            with self.assertRaises(files.AvatarReviewRequired):
+                upload.upload_profile_picture(self.page, self.reservation, self.store, timeout_ms=800)
+        self.assertEqual(self.store.state(self.reservation)['status'], 'uploading')
+        self.assertEqual(self.store.state(self.reservation)['attempts'], 3)
+        self.assertEqual(self.run_flow(), 'saved')
+        self.assertEqual(self.counts(), [1, 1, 0])
+        self.assertEqual(self.store.state(self.reservation)['attempts'], 3)
+
     def test_explicit_save_failures_stop_after_two_retries(self):
         self.options = {'saveFailures': 10}
         self.start()

@@ -5,3 +5,4 @@ requests==2.34.2
 PySocks==1.7.1
 playwright==1.63.0
 Pillow==12.3.0
+pywinauto==0.6.9; sys_platform == 'win32'

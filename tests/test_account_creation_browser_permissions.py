@@ -3,6 +3,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, sync_playwright
@@ -395,16 +396,29 @@ class NotificationEntryTests(unittest.TestCase):
     def test_resumed_workflow_cannot_run_before_permissions_are_applied(self):
         browser, driver = MagicMock(), MagicMock()
         browser.contexts = [MagicMock()]
+        browser.contexts[0].pages = [SimpleNamespace(url='https://www.facebook.com/')]
         driver.chromium.connect_over_cdp.return_value = browser
         events = []
         with patch.object(webmail, 'environment_lock'), patch.object(profiles, 'AdsPowerProfileClient'), patch.object(
                 webmail, 'RegistrationState'), patch.object(webmail, 'AvatarStore'), patch.object(webmail, 'CoverStore'), patch.object(
                 webmail, 'Workflow') as workflow, patch.object(webmail, 'sync_playwright') as factory, patch.object(
-                webmail, 'allow_facebook_notifications', side_effect=lambda context: events.append('allow')):
+                webmail, 'allow_facebook_notifications', side_effect=lambda context: events.append('allow')), patch.object(
+                webmail, 'ensure_facebook_notifications_ready', side_effect=lambda page: events.append('cleanup')):
             factory.return_value.__enter__.return_value = driver
             workflow.return_value.run.side_effect = lambda *args, **kwargs: events.append('resume') or webmail.WebmailLoginResult('fake-env','resumed')
             webmail.login_webmail_in_environment('fake-env', {'full_name':'Example Surname','remark':'example@example.test','email_password':'fake'}, submit_profile=True)
-        self.assertEqual(events, ['allow', 'resume'])
+        self.assertEqual(events, ['allow', 'cleanup', 'resume'])
+
+    def test_existing_notification_cleanup_failure_stops_before_workflow(self):
+        browser, driver = MagicMock(), MagicMock()
+        browser.contexts = [MagicMock()]
+        browser.contexts[0].pages = [SimpleNamespace(url='https://www.facebook.com/')]
+        driver.chromium.connect_over_cdp.return_value = browser
+        with patch.object(webmail,'environment_lock'), patch.object(profiles,'AdsPowerProfileClient'), patch.object(webmail,'RegistrationState'), patch.object(webmail,'AvatarStore'), patch.object(webmail,'CoverStore'), patch.object(webmail,'Workflow') as workflow, patch.object(webmail,'sync_playwright') as factory, patch.object(webmail,'allow_facebook_notifications'), patch.object(webmail,'ensure_facebook_notifications_ready',side_effect=permissions.NotificationPermissionError('blocked')):
+            factory.return_value.__enter__.return_value = driver
+            with self.assertRaises(permissions.NotificationPermissionError):
+                webmail.login_webmail_in_environment('fake-env',{'full_name':'Example Surname','remark':'example@example.test','email_password':'fake'},submit_profile=True)
+            workflow.return_value.run.assert_not_called()
 
     def test_permission_error_does_not_enter_invitation_or_register_and_cli_reports_it(self):
         config = {'full_name':'Example Surname','remark':'example@example.test','email_password':'fake'}

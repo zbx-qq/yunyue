@@ -1,5 +1,23 @@
 # Google 表格账号创建队列
 
+2026-10-23三机部署以`docs/account-cluster.md`为最新入口：每机3条、总9条，原15秒业务/关闭重试追加3次、整批结束10秒与15秒开窗错峰保持；新任务统一Shifter美国SOCKS5独立会话1800秒。三台统一从.78管理页选范围启动，历史原环境/断点保留；本次只启动基础服务且生产暂停。下文单机四条的说明是历史记录。
+
+2026-10-23最新业务调度：每批及同时执行上限4，本批全部结束后等待10秒；业务失败及关闭核查重试等待改为15秒，首次加3次预算不变。生产服务与指定行入口同步选择4条，不因一条先结束提前补下一批。原15秒开窗错峰、原环境/断点和回填规则不变；下文早期3条/业务20秒描述以本段为准。此次未启动任务。
+
+2026-10-23读取网络恢复：`SheetClient`的`read/read_pending`遇超时、连接/响应传输中断、HTTP429或5xx时，分别等待5/10/20秒追加至多3次相同页的只读请求。版本/来源、鉴权、非JSON、分页/资料异常及证书验证失败仍停止，不用旧缓存派发账号；`update`不在请求层自动重发，继续由原完成记录补回填。公共方法签名、Google请求及响应协议不变。
+
+指定行手动入口在读取重试耗尽后记录`source_read_paused`，结束领取并让原调度器收齐在途账号的结果和原关闭重试，不再直接抛异常跳过这些结果；剩余账号保持pending。运行记录最终为`paused_source_unavailable`、退出码3，区别全部完成；网络恢复后用户手动执行剩余范围。首次预检查读取失败时不会入队或启动。每批3条/10秒、业务20秒/追加3次、环境和断点防重保持，改代码不启动任务。
+
+线上现有Google脚本/表格在回填后会自动将E列改为DONE，用户于2026-10-23确认这是预期行为；本地客户端仍仅发送F/G及可选H字段，不新增status写参数。仓库脚本的E只读约束描述的是本地接口，不代表线上自定义自动化不会改变E。
+
+指定行未执行队列续接（2026-10-22）：原整批入队后退出，后续可用相同`--start-row/--count --execute`继续其中尚未开始的范围，不加`--retry-existing`。仅允许原记录为pending、环境为空、资料摘要一致、原加密载荷仍在且业务索引没有任何准备/创建记录；不会删除或重新入队替换原身份。已创建/失败/完成或其他running仍停止核查，失败原环境续跑仍用原`--retry-existing`，三条一批/十秒及重试策略不变。
+
+2026-10-22用户澄清：Create Page的三次重试必须重新点击。原批量上下文每轮允许一次有效表单提交，首次加三次调用仍不进入Step1才截图结束；每次先检查已有Step1和明确拒绝，成功/拒绝即停止重提。原20秒、三条一批/十秒、原环境及F/G/H回填、E不动保持；Google脚本无需更新。覆盖下文三次仅核查的旧描述；开发不重跑任务。
+
+2026-10-22新增完成例外：Create Page提交后的首次及3次自动续跑仍无法确认Step1时，业务在原环境锁内先截图到用户工作日志目录并保存路径，再返回原`unavailable`结果，Page仍写固定“无法创建主页”，同时写F编号/G日期，E不动。截图/状态写入失败仍失败，其他前置错误不套用。复用现有Google v5写接口及补回填机制，无需为本次规则修改Apps Script；开发不启动或重跑任务。
+
+2026-10-22指定行手动批量入口调度更新：`work/run_sheet_batch.py`复用`account_creation.batch`，每批最多3条，本批全部结束后等10秒再领取/创建下一批；不会因一条先结束就补位。末批不足3条照常运行，原15秒开窗错峰及20秒/追加3次重试、原环境断点和补回填机制不变。该开发变更不启动任务或轮询服务；需要用户手动运行指定范围命令。
+
 ## 范围和当前状态
 
 队列由 `task_queue.sheet_accounts`、`account_store`、`account_worker` 负责，独立于邀请和绑卡。
@@ -18,6 +36,7 @@
 | E status | 只筛选严格等于 `NEW`，从不修改 |
 | F adsPower编号 | 只有空白才入队；全流程完成后写 AdsPower `serial_number` |
 | G 完成时间 | 首次全流程完成日期，显示为 `2026年10月20日`，无时分秒 |
+| H Page | 用户指定表头；平台明确提示账号太新/近期创建过多时填写`无法创建主页`，同时回填F/G；E不动 |
 
 ## Google 接口升级
 
@@ -27,9 +46,9 @@
 
 - `action=read`：兼容原公开字段分页，不返回 B/D。
 - `action=read_pending`：鉴权后只返回 `NEW` 且编号为空的候选，包含 `email_password` 和 `proxy`，供创建使用。
-- `action=update`：只接受 `email` 和 `updates.adsPowerId/completed_on` 两个回填字段；编号必须为正整数串，日期为有效 `YYYY-MM-DD`。
+- `action=update`：按邮箱接收 `updates.adsPowerId/completed_on`，可选`page_creation_result`只允许`无法创建主页`；不允许写status。编号必须为正整数串，日期为有效 `YYYY-MM-DD`。
 - 三种响应均包含 `apiVersion=v5` 和 `source=表格ID/工作表名`，客户端核对来源后才导入；v4 不能替代 v5 完成日期确认。
-- 按邮箱在整表唯一定位，不信任行号；一次写入 F:G，E 和其他账号资料不写。相同编号和日期重试成功，既有不同编号或日期则拒绝覆盖。
+- 按邮箱在整表唯一定位，不信任行号；普通结果写入F:G，明确限制结果一次写入F:H，E和其他账号资料不写。相同结果重试成功，既有不同编号、日期或H列结果拒绝覆盖。H1空白时自动填`Page`，兼容已存在的`Page`或旧`主页创建结果`且不改名，其他表头或无表头但包含其他数据时停止，不覆盖。
 - G 列写入真正的表格日期值并仅显示年月日；按表格时区解析调用方给出的日历日期，不用回填当下时间推算日期。
   实现使用 Google 官方 [parseDate](https://developers.google.com/apps-script/reference/utilities/utilities#parsedatedate,-timezone,-format)
   及 [setNumberFormat](https://developers.google.com/apps-script/reference/spreadsheet/range#setnumberformatnumberformat)。
@@ -76,6 +95,7 @@ class Adapter:
 3. `environment_id` 已有时必须复用，未知创建仍核查。创建 ID 应先在业务索引可靠保存，再同步调用
    `on_environment_created`；回调写盘失败应立即停止后续操作，不能吞掉异常或重建环境。
 4. 成功返回 `outcome=completed`；业务成功仅关闭待核查可返回 `close_pending`，两者都允许编号回填。
+   2026-10-22补充：账号个人步骤已完成，且公共主页准确提示账号太新或近期创建过多时，也结束业务并可选返回`page_creation_result="无法创建主页"`。调用方将其与编号、首次记录日期一同持久化/回填；不继续创建或定时重试主页，普通失败不适用。表格脚本保持v5并扩展此可选字段，必须在原Apps Script项目发布新版本；旧部署不支持H列时只保留待回填，不重新创建。批量库v4、账号队列v3在首次原入口访问时事务升级，开发不迁移真实库。
    `failed/review` 不回填。成功条件仍是原完整注册、图片、2FA、Done 和本人首页核查，不以登录成功或退出码代替。
    不返回密码、TOTP 密钥对象、网页正文或整份详细业务结果。
    **2026-10-20 补充：成功返回必须增加 `completed_on`，格式 YYYY-MM-DD，按北京时间首次业务完成日记录。**
@@ -111,6 +131,10 @@ class Adapter:
 示例的 adapter 已实现；其中全部来源、目录、分组必须换成实际配置。batch_database 需指向当前项目原 `work/account_creation/batch/tasks.sqlite3`，适配器拒绝切换新空库。
 程序不读取 `.env`、`test.py` 或 `test2.py`，也不自动恢复本机生产。填入 NEW 数据本身不会启动进程，需要明确手动启动入口。
 
+AdsPower启用安全校验时，可在外部配置 `execution.api_key_file` 指定仅包含API Key的绝对文件路径。
+显式执行或补查编号时，账号队列在装配适配器前将其加载到当前进程的 `ADSPOWER_API_KEY`，入口退出恢复原值；
+不写入系统/用户环境变量或Git，不改变未配置该选项时的原环境变量行为。`--status`、`--sync-only`不读取此文件。
+
 ```powershell
 # Only import eligible records; encrypted DB write, no creation or spreadsheet write.
 .\.venv-webhook\Scripts\python.exe -m task_queue.account_worker --config 'C:\YourPrivateConfig\account-queue.json' --sync-only
@@ -127,3 +151,7 @@ class Adapter:
 头像和背景图按用户最新要求各自循环；同环境仍用原图。启动前已备份图片/批量索引，图片库v3预检查不新增分配、不推进位置。
 离线验证：`test_sheet_accounts.py`、`test_account_queue.py`，Apps Script 隔离服务模拟在
 `tests/google_sheet_accounts_test.cjs`，不访问真实 Google/AdsPower。
+
+2026-10-22指定实际行号的手动批次（`work/run_sheet_batch.py`）沿用原`batch.run_batch(workers=None)`，同时执行上限为6；预检查输出和运行记录显示`max_active_tasks=6`。满额不领取下一行，已有任务最终结果释放名额，重试等待仍占用；15秒开窗节奏、失败20秒后最多追加3次、原环境断点及F/G回填保持。失败保留的闲置窗口不自动关闭。修改代码不代表启动批次或恢复持续队列，已运行旧进程不会自动应用新限制。
+
+2026-10-23运营更新资料规则：未创建环境的pending及仅source_changed核查任务，执行前采用Google最新有效资料；原业务索引尚未发创建请求时同步摘要，保留任务身份，行号移动同步实际行号。已创建/创建不明环境不重建，继续原环境和断点；AccountStore.begin可选指纹条件防并发派发旧资料。此条覆盖早期资料变化一律停止的描述。

@@ -9,23 +9,25 @@ function fixture() {
     ['one@example.invalid','fixture-password','Example User','proxy.invalid:443:u:p','NEW','',''],
     ['done@example.invalid','private-done','Done User','private-proxy','DONE','',''],
     ['existing@example.invalid','private-existing','Existing User','private-existing-proxy','NEW','2057','']];
-  const state = {writes:0, locked:false, busy:false, fail:false, errors:[]};
+  const state = {writes:0, locked:false, busy:false, fail:false, errors:[], columns:8};
   const sheet = {
+    getMaxColumns:()=>state.columns,
+    insertColumnsAfter:(index,count)=>{assert.equal(index,7);assert.equal(count,1);state.columns=8;},
     getLastRow:()=>rows.length,
     getParent:()=>({getSpreadsheetTimeZone:()=> 'Asia/Shanghai'}),
     getRange(r,c,h,w) {
       return {
-        getDisplayValues:()=>rows.slice(r-1,r-1+h).map(row=>row.slice(c-1,c-1+w).map(value=>value && value.fixtureDate ? value.fixtureDate : String(value))),
+        getDisplayValues:()=>rows.slice(r-1,r-1+h).map(row=>Array.from({length:w},(_,i)=>row[c-1+i]).map(value=>value && value.fixtureDate ? value.fixtureDate : String(value ?? ''))),
         setNumberFormat(format) {
           assert.deepEqual([c,h,w],[7,1,1]);assert.equal(format,'yyyy"年"m"月"d"日"');
         },
         setValues(values) {
           assert.equal(state.locked,true);
           // Status E is protected: including E in the write reproduces the user's validation failure.
-          assert.deepEqual([c,h,w],[6,1,2]);
+          assert(h===1 && ((c===6 && (w===2 || w===3)) || (c===8 && r===1 && w===1)));
           if(state.fail)throw Error('fixture-write-error');
-          state.writes++;
-          rows[r-1][5]=values[0][0];rows[r-1][6]=values[0][1];
+          if(c===6)state.writes++;
+          for(let i=0;i<w;i++) rows[r-1][c-1+i]=values[0][i];
         }
       };
     }
@@ -120,5 +122,34 @@ test('busy and unexpected write failures do not leak inputs',()=>{
   f.state.busy=false;f.state.fail=true;const r=f.update('2058');
   assert.equal(r.error_code,'internal');assert.equal(f.state.locked,false);
   assert(!JSON.stringify(r).includes('fixture-write-error'));assert(f.state.errors[0].includes('fixture-write-error'));
+});
+test('refused page writes F:G:H together without changing status, and is idempotent',()=>{
+  const f=fixture(), updates={adsPowerId:'2058',completed_on:'2026-10-19',page_creation_result:'无法创建主页'};
+  const before=f.rows[1].slice(0,5);
+  let r=f.update('2058',{updates});
+  assert.equal(r.success,true);assert.equal(r.row.page_creation_result,'无法创建主页');
+  assert.equal(f.rows[0][7],'Page');assert.deepEqual(f.rows[1].slice(0,5),before);
+  r=f.update('2058',{updates});assert.equal(r.success,true);assert.equal(f.state.writes,1);
+});
+test('occupied H column or conflicting result does not write F:G',()=>{
+  for(const [header,value] of [['Other column',''],['主页创建结果','other'],['','unrelated']]){
+    const f=fixture();f.rows[0][7]=header;f.rows[1][7]=value;
+    assert.equal(f.update('2058',{updates:{adsPowerId:'2058',completed_on:'2026-10-19',page_creation_result:'无法创建主页'}}).error_code,'page_result_conflict');
+    assert.equal(f.state.writes,0);assert.equal(f.rows[1][5],'');
+  }
+});
+test('only the fixed refused-page message is accepted',()=>{
+  const f=fixture();assert.equal(f.update('2058',{updates:{adsPowerId:'2058',completed_on:'2026-10-19',page_creation_result:'=formula'}}).error_code,'invalid_page_result');
+  assert.equal(f.state.writes,0);
+});
+test('a sheet with seven columns gains H only for refused-page writeback',()=>{
+  const f=fixture();f.state.columns=7;
+  const r=f.update('2058',{updates:{adsPowerId:'2058',completed_on:'2026-10-19',page_creation_result:'无法创建主页'}});
+  assert.equal(r.success,true);assert.equal(f.state.columns,8);assert.equal(f.rows[1][7],'无法创建主页');
+});
+test('existing Page header is preserved while writing only the dedicated row',()=>{
+  const f=fixture();f.rows[0][7]='Page';
+  const r=f.update('2058',{updates:{adsPowerId:'2058',completed_on:'2026-10-19',page_creation_result:'无法创建主页'}});
+  assert.equal(r.success,true);assert.equal(f.rows[0][7],'Page');assert.equal(f.rows[1][7],'无法创建主页');
 });
 console.log(JSON.stringify({passed,real_network_requests:0,real_sheet_writes:0}));

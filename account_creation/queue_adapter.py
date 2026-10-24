@@ -60,10 +60,12 @@ class Adapter:
                 raise QueueAdapterError('原批量索引或初始化记录缺失，请恢复原记录')
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
                 version = db.execute('PRAGMA user_version').fetchone()[0]
-                expected = batch_state.TASK_COLUMNS - {'completed_on'}
+                expected = batch_state.TASK_COLUMNS - {'completed_on', 'page_creation_result'}
                 if version == 1:
                     expected = expected - {'diagnostic'}
                 elif version == 3:
+                    expected = batch_state.TASK_COLUMNS - {'page_creation_result'}
+                elif version == 4:
                     expected = batch_state.TASK_COLUMNS
                 elif version != 2:
                     raise QueueAdapterError('原批量索引版本无效，请核查')
@@ -78,6 +80,8 @@ class Adapter:
         # 不暴露详细业务结果（含密钥）、配置或异常正文。
         payload = {'outcome': result.outcome, 'environment_id': result.environment,
                    'completed_on': result.completed_on}
+        if result.page_creation_result:
+            payload['page_creation_result'] = result.page_creation_result
         if result.reason:
             payload['reason'] = result.reason
         if result.diagnostic:
@@ -119,7 +123,7 @@ class Adapter:
                 if isinstance(prepared, batch.BatchResult):
                     return self._result(prepared)
                 # 直接同步执行，无新子进程；返回时原业务调用和关闭核查均已退出。
-                # 保留20秒/追加3次重试、账号/实际环境锁及窗口启动冷却。
+                # 复用批量层当前等待/追加3次重试、账号/实际环境锁及窗口启动冷却。
                 result = batch.execute_with_retries(account, self.options, self.store.database, prepared,
                                                     workers=None)
                 return self._result(result)

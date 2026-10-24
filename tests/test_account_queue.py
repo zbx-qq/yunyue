@@ -129,6 +129,7 @@ class QueueTests(unittest.TestCase):
         self.store.complete(self.account.task_id, 'env-one', '2026-10-19')
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('ALTER TABLE account_tasks DROP COLUMN completed_on')
+            db.execute('ALTER TABLE account_tasks DROP COLUMN page_creation_result')
             db.execute('PRAGMA user_version=1')
         row = self.store.get(self.account.task_id)
         self.assertEqual(row['state'], 'completed')
@@ -138,6 +139,33 @@ class QueueTests(unittest.TestCase):
         self.runner.deliver()
         self.sheet.write_result.assert_not_called()
         self.adapter.query_environment.assert_not_called()
+
+    def test_page_refusal_is_durable_and_writeback_retry_never_executes_again(self):
+        def execute(**kwargs):
+            return {**self.execute(**kwargs), 'page_creation_result': '无法创建主页'}
+        self.adapter.execute.side_effect = execute
+        self.sheet.write_result.side_effect = [SheetError('offline write failure'), None]
+        self.runner.run_once()
+        row = self.store.get(self.account.task_id)
+        self.assertEqual((row['state'], row['page_creation_result'], row['completed_on']),
+                         ('completed', '无法创建主页', '2026-10-19'))
+        self.now += 31
+        self.runner.run_once()
+        self.adapter.execute.assert_called_once()
+        self.assertEqual(self.store.get(self.account.task_id)['state'], 'reported')
+        self.sheet.write_result.assert_called_with('one@example.invalid', '2058', '2026-10-19',
+                                                  page_creation_result='无法创建主页')
+
+    def test_v2_schema_preserves_existing_number_day_and_adds_empty_page_result(self):
+        import sqlite3
+        from contextlib import closing
+        self.runner.run_once()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('ALTER TABLE account_tasks DROP COLUMN page_creation_result')
+            db.execute('PRAGMA user_version=2')
+        row = self.store.get(self.account.task_id)
+        self.assertEqual((row['state'], row['serial_number'], row['completed_on'], row['page_creation_result']),
+                         ('reported', '2058', '2026-10-19', ''))
 
     def test_wrong_metadata_environment_does_not_write(self):
         self.adapter.query_environment.return_value = {'environment_id': 'other', 'serial_number': '2058'}

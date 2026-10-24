@@ -8,8 +8,9 @@ from PIL import Image
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, expect, sync_playwright
 
 from account_creation import profiles
+from account_creation import PAGE_READY_TIMEOUT_MS
 from account_creation.api_diagnostics import ApiDiagnostic, attach_diagnostic, error_diagnostic
-from account_creation.browser_permissions import allow_facebook_notifications
+from account_creation.browser_permissions import allow_facebook_notifications, ensure_facebook_notifications_ready
 from account_creation.avatar_save import _same_profile
 from account_creation.avatar_verification import image_signature, parse_signature, signatures_match
 from account_creation.cover_files import CoverError, CoverReviewRequired, CoverStore, DEFAULT_BACKGROUND_DIRECTORY
@@ -205,7 +206,7 @@ def _save_current_preview(page, reservation, store, original_url, payload, timeo
 
 
 @keep_profile_at_top(lambda message: _failure(message, 'cover_scroll', 'cover_scroll_failed'))
-def verify_saved_cover(page, expected, original_url, *, timeout_ms=30000):
+def verify_saved_cover(page, expected, original_url, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
     with _phase('cover_verify', data_reason='cover_signature_invalid'):
         parse_signature(expected)
     with _phase('cover_save_wait', timeout_reason='cover_save_visible'):
@@ -270,7 +271,7 @@ def _confirm_missing_unsaved_preview(page, original_url, timeout_ms):
 
 
 @keep_profile_at_top(lambda message: _failure(message, 'cover_scroll', 'cover_scroll_failed'))
-def upload_and_save_cover(page, reservation, store, *, timeout_ms=30000):
+def upload_and_save_cover(page, reservation, store, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
     """新封面只选择一次文件、只点一次保存；保存中/已保存仅核查。"""
     original_url = page.url
     started = False
@@ -372,6 +373,7 @@ def upload_cover_in_environment(environment_id, config=None, *, directory=DEFAUL
                     page = bounded_browser_call(browser.contexts[0], 'new_page', timeout=10)
                     bounded_browser_call(page, 'bring_to_front', timeout=5)
                     page.goto('https://www.facebook.com/', wait_until='domcontentloaded', timeout=30000)
+                    ensure_facebook_notifications_ready(page)
                     open_own_profile(page, name)
                     return upload_and_save_cover(page, reservation, store)
                 except PlaywrightError:

@@ -56,7 +56,11 @@ class AccountStore:
                 connection.execute('ALTER TABLE account_tasks ADD COLUMN completed_on TEXT')
                 connection.execute("UPDATE account_tasks SET reason='completion_date_required' WHERE state='completed'")
                 connection.execute('PRAGMA user_version=2')
-            elif version != 2:
+                version = 2
+            if version == 2:
+                connection.execute("ALTER TABLE account_tasks ADD COLUMN page_creation_result TEXT NOT NULL DEFAULT ''")
+                connection.execute('PRAGMA user_version=3')
+            elif version != 3:
                 raise AccountStateError('不支持的账号队列版本')
             source = connection.execute('SELECT value FROM source').fetchall()
             if len(source) != 1 or source[0][0] != self.source:
@@ -99,6 +103,27 @@ class AccountStore:
             row = db.execute('SELECT * FROM account_tasks WHERE task_id=?', (task_id,)).fetchone()
             return dict(row) if row else None
 
+    def refresh_uncreated(self, account):
+        """Only an uncreated pending/source-changed task may adopt current sheet data."""
+        payload = self.cipher.seal(account.config, account.task_id)
+        address = self.cipher.seal({'email': account.email}, account.task_id)
+        with self.transaction() as db:
+            old = db.execute('SELECT * FROM account_tasks WHERE task_id=?', (account.task_id,)).fetchone()
+            if old is None:
+                db.execute('''INSERT INTO account_tasks
+                    (task_id,fingerprint,payload,address,state,created_at,updated_at)
+                    VALUES (?,?,?,?,'pending',?,?)''',
+                    (account.task_id, account.fingerprint, payload, address, self.clock(), self.clock()))
+                return True
+            eligible = old['state'] == 'pending' or (old['state'] == 'review' and old['reason'] == 'source_changed')
+            if (not eligible or old['environment_id'] is not None or old['serial_number'] is not None
+                    or old['completed_on'] is not None or old['page_creation_result']):
+                return False
+            db.execute("""UPDATE account_tasks SET fingerprint=?,payload=?,address=?,state='pending',
+                reason='',updated_at=? WHERE task_id=?""",
+                (account.fingerprint, payload, address, self.clock(), account.task_id))
+            return True
+
     def rows(self, state):
         with self.transaction() as db:
             return [dict(row) for row in db.execute(
@@ -114,10 +139,10 @@ class AccountStore:
             return db.execute("UPDATE account_tasks SET state='review',reason='interrupted',updated_at=? WHERE state='running'",
                               (self.clock(),)).rowcount
 
-    def begin(self, task_id):
+    def begin(self, task_id, *, fingerprint=None):
         with self.transaction() as db:
-            return bool(db.execute("UPDATE account_tasks SET state='running',updated_at=? WHERE task_id=? AND state='pending'",
-                                   (self.clock(), task_id)).rowcount)
+            return bool(db.execute("UPDATE account_tasks SET state='running',updated_at=? WHERE task_id=? AND state='pending' AND (? IS NULL OR fingerprint=?)",
+                                   (self.clock(), task_id, fingerprint, fingerprint)).rowcount)
 
     def bind_environment(self, task_id, environment_id):
         if not isinstance(environment_id, str) or not ENVIRONMENT.fullmatch(environment_id):
@@ -137,8 +162,10 @@ class AccountStore:
             db.execute("UPDATE account_tasks SET state=?,reason=?,updated_at=? WHERE task_id=? AND state IN ('pending','running')",
                        ('failed' if failed else 'review', reason, self.clock(), task_id))
 
-    def complete(self, task_id, environment_id, completed_on=None):
+    def complete(self, task_id, environment_id, completed_on=None, *, page_creation_result=''):
         # 成功必须先可靠持久化。后续查编号/写表失败不再进入 execute。
+        if page_creation_result not in ('', '无法创建主页'):
+            raise AccountStateError('主页创建结果无效，禁止回填')
         self.bind_environment(task_id, environment_id)
         try:
             completed_on = completion_date(completed_on)
@@ -147,8 +174,8 @@ class AccountStore:
             completed_on = None
         reason = '' if completed_on else 'completion_date_required'
         with self.transaction() as db:
-            if db.execute("UPDATE account_tasks SET state='completed',payload=NULL,reason=?,completed_on=?,updated_at=? WHERE task_id=? AND state='running' AND environment_id=?",
-                          (reason, completed_on, self.clock(), task_id, environment_id)).rowcount != 1:
+            if db.execute("UPDATE account_tasks SET state='completed',payload=NULL,reason=?,completed_on=?,page_creation_result=?,updated_at=? WHERE task_id=? AND state='running' AND environment_id=?",
+                          (reason, completed_on, page_creation_result, self.clock(), task_id, environment_id)).rowcount != 1:
                 raise AccountStateError('完成结果未保存，禁止继续回填')
 
     def save_number(self, task_id, value):

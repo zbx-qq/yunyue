@@ -208,6 +208,10 @@ class WorkflowPageTests(unittest.TestCase):
         self.initial_password_prompt = False
         self.hold_initial_password = False
         self.display_name = CONFIG['full_name']
+        # 原生通知由独立门禁测试覆盖；本组只测试注册/图片/2FA断点。
+        notification_gate = patch.object(flow, 'ensure_facebook_notifications_ready', return_value='ready')
+        notification_gate.start()
+        self.addCleanup(notification_gate.stop)
         remark_read = patch.object(flow.AdsPowerRemarkClient, 'get_remark', side_effect=lambda env: self.remark)
         remark_read.start()
         self.addCleanup(remark_read.stop)
@@ -1391,6 +1395,25 @@ class WorkflowPageTests(unittest.TestCase):
             runner.run(self.context, login=lambda p: 'logged_in')
         self.assertEqual(self.calls['submit'], 1)
         self.assertEqual(self.calls['avatar'], 1)
+
+    def test_resume_inflight_avatar_preserves_original_upload_without_profile_menu_click(self):
+        self.fail_after = 'avatar'
+        with self.assertRaises(reg.RegistrationReviewRequired):
+            self.run_flow()
+        self.context.pages[0].set_content('''<main aria-hidden="true"><div>
+          <button aria-label="Profile picture actions">Photo</button>
+          <div role="button"><span>Example Surname</span></div><a href="#edit">Edit profile</a>
+          </div></main><div role="dialog" aria-modal="true" aria-label="Choose profile picture">Uploading</div>''')
+        self.restart()
+        runner = self.runner()
+        runner.avatar_store.state.return_value = {'status': 'uploading'}
+        with patch.object(flow.AdsPowerRemarkClient, 'get_remark', side_effect=lambda env: self.remark), \
+                patch.object(totp_code.time, 'time', return_value=60):
+            result = runner.run(self.context, login=lambda p: 'logged_in')
+        self.assertEqual(result.facebook_home_status, 'opened')
+        self.assertEqual(self.calls['submit'], 1)
+        self.assertEqual(self.calls['profile'], 1)
+        self.assertEqual(self.calls['avatar'], 2)
 
     def test_replaced_key_in_remark_never_generates_code(self):
         self.fail_after = 'remark'

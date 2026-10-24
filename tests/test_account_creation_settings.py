@@ -4,6 +4,7 @@ import unittest
 from playwright.sync_api import sync_playwright
 
 from account_creation import settings_navigation as nav
+from account_creation.api_diagnostics import ApiDiagnostic, error_diagnostic
 
 
 SIDEBAR_SETTINGS = '''<div role="navigation" aria-label="Navigation within settings">
@@ -65,11 +66,27 @@ class SettingsPageTests(unittest.TestCase):
     def open(self):
         return nav.open_settings_page(self.page, timeout_ms=250)
 
+    def test_missing_search_records_specific_layout_reason(self):
+        self.page.goto('https://www.facebook.com/settings')
+        self.page.set_content(SIDEBAR_SETTINGS)
+        self.page.get_by_role('textbox', name='Settings search input box').evaluate('e=>e.remove()')
+        with self.assertRaises(nav.SettingsNavigationReviewRequired) as caught:
+            nav._confirm_settings(self.page, 100)
+        diagnostic = ApiDiagnostic.decode(error_diagnostic(caught.exception))
+        self.assertEqual((diagnostic.stage, diagnostic.reason), ('settings_layout', 'settings_search'))
+
     def test_menu_sequence_and_page_confirmation(self):
         self.fixture()
         self.assertEqual(self.open(), 'opened')
         self.assertEqual(self.page.evaluate('clicks'), [1, 1, 1])
         self.assertFalse(self.page.is_closed())
+
+    def test_new_account_button_preserves_settings_menu_sequence(self):
+        self.fixture()
+        self.page.get_by_role('button',name='Your profile',exact=True).evaluate(
+            'e=>e.setAttribute("aria-label","Account, your profile")')
+        self.assertEqual(self.open(),'opened')
+        self.assertEqual(self.page.evaluate('clicks'),[1,1,1])
 
     def test_missing_navigation_buttons_retry_after_one_scroll_without_reclicking(self):
         for selector in ('[aria-label="Your profile"]', '#privacy', '#submenu a'):

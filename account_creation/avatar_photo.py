@@ -7,6 +7,7 @@ from playwright.sync_api import Error as PlaywrightError, expect
 from account_creation.avatar_files import AvatarReviewRequired
 from account_creation.avatar_verification import photo_matches_signature
 from account_creation.profile_home import _facebook_page
+from account_creation import PAGE_READY_TIMEOUT_MS
 
 
 def _photo_id(url):
@@ -45,7 +46,7 @@ def _photo_candidate(page):
     return images.nth(first['index'])
 
 
-def verify_full_profile_picture(page, expected, original_url, *, timeout_ms=30000):
+def verify_full_profile_picture(page, expected, original_url, *, timeout_ms=PAGE_READY_TIMEOUT_MS):
     """仅在刷新后的缩略图未确认时调用；打开大图本身不代表核查成功。"""
     try:
         if not _facebook_page(page.url) or not _facebook_page(original_url):

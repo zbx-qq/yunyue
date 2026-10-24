@@ -676,7 +676,7 @@ class CoverAdapterTests(unittest.TestCase):
         browser.contexts = [MagicMock()]
         browser.contexts[0].new_page.return_value = page
         playwright.chromium.connect_over_cdp.return_value = browser
-        with patch.object(cover, 'allow_facebook_notifications') as allow, patch.object(cover, 'environment_lock'), patch.object(cover, 'CoverStore', return_value=store), patch.object(
+        with patch.object(cover, 'ensure_facebook_notifications_ready', return_value='ready') as ready, patch.object(cover, 'allow_facebook_notifications') as allow, patch.object(cover, 'environment_lock'), patch.object(cover, 'CoverStore', return_value=store), patch.object(
                 profiles, 'AdsPowerProfileClient', return_value=client), patch.object(cover, 'sync_playwright') as factory, patch.object(
                 cover, 'bounded_browser_call', side_effect=lambda obj, method, timeout: getattr(obj, method)()), patch.object(
                 cover, 'open_own_profile') as navigate, patch.object(cover, 'upload_and_save_cover', return_value='saved') as send:
@@ -684,6 +684,7 @@ class CoverAdapterTests(unittest.TestCase):
             self.assertEqual(cover.upload_cover_in_environment('example-env', {'full_name': 'Example Surname'}), 'saved')
         client.start_environment.assert_called_once_with('example-env')
         allow.assert_called_once_with(browser.contexts[0])
+        ready.assert_called_once_with(page)
         client.create_profile.assert_not_called()
         store.reserve.assert_called_once_with('example-env')
         navigate.assert_called_once_with(page, 'Example Surname')

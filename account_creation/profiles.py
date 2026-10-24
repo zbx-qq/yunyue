@@ -21,16 +21,16 @@ IP_LOOKUP_URL = "https://ipwho.is/"
 # 以后从 Google Sheets 或其他共享表格 API 读取相同字段，交给同一个创建入口。
 # 仓库中只保留空值或虚构资料；本机临时填入的真实备注和密码不能提交 Git。
 PROFILE_CONFIG = {
-    "name": "new",  # 新环境名称
-    "group_id": "0",  # AdsPower 分组 ID
-    "remark": "example@example.test",  # 本机填写邮箱，真实资料不提交
-    "email_password": "",  # 本机填写邮箱密码
-    "full_name": "Example User",  # 本机填写注册姓名
+    "name": "test",       # 环境名称，在 AdsPower 环境列表里显示
+    "group_id": "",     # 分组 ID，填字符串；"0" 表示未分组，不是分组名称
+    "remark": "",        # 环境备注，可以暂时填写邮箱资料
+    "email_password": "",  # 邮箱登录密码；填写后备注自动组合为 邮箱|邮箱密码，remark 只填邮箱
+    "full_name": " ",  # 新账号完整姓名，例如 Vivian Sutherland；英文名在前、姓在后，两个词
     "proxy": {
-        "host": "",  # 本机填写 SOCKS5 代理主机
-        "port": 1080,
-        "username": "",  # 本机填写代理账号
-        "password": "",  # 本机填写代理密码
+        "host": "",      # SOCKS5 代理 IP 或域名，只填主机，不带协议和端口
+        "port": 443,    # 代理端口，填数字，范围 1 到 65535
+        "username": "",  # 代理账号；无需账号密码的代理，两项都留空
+        "password": "",  # 代理密码；需要认证时，账号和密码都要填写
     },
 }
 
@@ -320,6 +320,12 @@ class AdsPowerProfileClient:
         """调用一次 V1 打开接口并返回 CDP 地址，不打印 API 原文或关闭环境。"""
         if not isinstance(environment_id, str) or not environment_id.strip():
             raise ProfileValidationError("请提供已创建环境的 ID")
+        from account_creation.api_diagnostics import ApiDiagnostic
+        def failure(reason, *, http=None, code=None):
+            diagnostic = ApiDiagnostic('browser_start', reason, http_status=http, api_code=code)
+            error = EnvironmentOpenError(diagnostic.describe())
+            error.diagnostic = diagnostic
+            return error
         try:
             with self.api_slot(), requests.Session() as session:
                 session.trust_env = False
@@ -330,21 +336,29 @@ class AdsPowerProfileClient:
                     headers=self._headers, timeout=(10, 60), allow_redirects=False,
                 )
             if response.status_code != 200:
-                raise EnvironmentOpenError("AdsPower 打开环境接口返回错误状态")
+                raise failure('authentication' if response.status_code in (401, 403) else 'http_error', http=response.status_code)
             body = response.json()
         except ApiRateLimitError as exc:
             error = EnvironmentOpenError(str(exc))
             error.diagnostic = exc.diagnostic
             raise error from None
-        except (requests.RequestException, ValueError):
-            raise EnvironmentOpenError("AdsPower 打开环境请求失败，请手动核对环境状态") from None
-        if not isinstance(body, dict) or type(body.get("code")) is not int or body["code"] != 0:
-            raise EnvironmentOpenError("AdsPower 未确认环境打开成功")
+        except requests.Timeout:
+            raise failure('timeout') from None
+        except requests.ConnectionError:
+            raise failure('connection') from None
+        except requests.RequestException:
+            raise failure('transport') from None
+        except ValueError:
+            raise failure('invalid_json') from None
+        if not isinstance(body, dict) or type(body.get("code")) is not int:
+            raise failure('invalid_response')
+        if body['code'] != 0:
+            raise failure('api_rejected', code=body['code'] if abs(body['code']) <= 10**9 else None)
         data = body.get("data")
         ws = data.get("ws") if isinstance(data, dict) else None
         endpoint = ws.get("puppeteer") if isinstance(ws, dict) else None
         if not isinstance(endpoint, str):
-            raise EnvironmentOpenError("AdsPower 未返回有效的浏览器控制地址")
+            raise failure('invalid_response')
         try:
             parsed = urlsplit(endpoint)
             valid = parsed.scheme in {"ws", "wss", "http", "https"} and bool(parsed.hostname)
@@ -352,7 +366,7 @@ class AdsPowerProfileClient:
         except ValueError:
             valid = False
         if not valid:
-            raise EnvironmentOpenError("AdsPower 未返回有效的浏览器控制地址")
+            raise failure('invalid_response')
         return endpoint
 
 

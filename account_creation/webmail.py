@@ -11,7 +11,8 @@ from playwright.sync_api import Error as PlaywrightError, TimeoutError as Playwr
 from account_creation import profiles
 from account_creation.api_diagnostics import attach_diagnostic
 from account_creation.api_rate_limit import browser_start_slot
-from account_creation.browser_permissions import NotificationPermissionError, allow_facebook_notifications
+from account_creation.browser_permissions import (NotificationPermissionError, allow_facebook_notifications,
+                                                  ensure_facebook_notifications_ready, FACEBOOK_ORIGINS)
 from account_creation.avatar_files import AvatarError, AvatarReviewRequired, AvatarStore, DEFAULT_AVATAR_DIRECTORY
 from account_creation.avatar_upload import upload_and_save_profile_picture
 from account_creation.cover_files import CoverError, CoverReviewRequired, CoverStore, DEFAULT_BACKGROUND_DIRECTORY
@@ -36,6 +37,7 @@ from account_creation.registration import (
     fill_and_submit_profile, registration_identity,
 )
 from account_creation.workflow import Workflow
+from account_creation.page_creation import PageCreationReviewRequired
 from shared.browser_control import bounded_browser_call
 from shared.environment_lock import environment_lock, EnvironmentInUse
 
@@ -83,6 +85,10 @@ class WebmailLoginResult:
     totp_done_status: str | None = None
     facebook_home_status: str | None = None
     completed_on: str | None = None
+    page_creation_status: str | None = None
+    page_id: str | None = None
+    page_creation_required: bool = False
+    page_creation_restriction: str | None = None
 
 
 def _validate_credentials(credentials):
@@ -244,6 +250,10 @@ def login_webmail_in_environment(environment_id, config=None, *, base_url=profil
                                                 'browser_connect', 'context_missing')
                     if open_invitation:
                         allow_facebook_notifications(browser.contexts[0])
+                        for existing in browser.contexts[0].pages:
+                            parsed = urlsplit(existing.url)
+                            if f'{parsed.scheme}://{parsed.netloc}' in FACEBOOK_ORIGINS:
+                                ensure_facebook_notifications_ready(existing)
                     if submit_profile:
                         return workflow.run(browser.contexts[0], login=lambda p: login_webmail_page(p, credentials),
                                             target_business=target_business)
@@ -357,6 +367,9 @@ def main(argv=None):
     except NotificationPermissionError as exc:
         print(f"通知权限设置停止：{exc}")
         return 6
+    except PageCreationReviewRequired as exc:
+        print(f"公共主页创建或核查停止：{exc}")
+        return 6
     except RegistrationReviewRequired as exc:
         print(f"注册结果需要核查：{exc}")
         return 6
@@ -370,12 +383,21 @@ def main(argv=None):
         print(f"邮箱登录未完成：{exc}")
         return 1
     if result.status == 'resumed':
-        print('已核对保存进度并完成续跑，未重复提交注册；已返回首页，浏览器保持打开')
+        if result.page_creation_status == 'unavailable':
+            print('个人账号已完成；无法创建主页（平台明确限制），不再重试主页创建；浏览器保持打开')
+        elif result.page_creation_status == 'verified':
+            print(f'已按原断点完成账号及公共主页核查；主页 ID={result.page_id}；浏览器保持打开')
+        else:
+            print('已核对保存进度并完成续跑，未重复提交注册；已返回首页，浏览器保持打开')
         return 0
     else:
         print("当前邮箱已登录，已确认账号" if result.status == "already_logged_in" else "邮箱登录成功")
     print("浏览器及邮箱标签页已保留")
-    if result.facebook_home_status == 'opened':
+    if result.page_creation_status == 'unavailable':
+        print('个人账号已完成；无法创建主页（平台明确限制），不再重试主页创建；浏览器保持打开')
+    elif result.page_creation_status == 'verified':
+        print(f'个人账号及公共主页已完成核查；主页 ID={result.page_id}；浏览器保持打开')
+    elif result.facebook_home_status == 'opened':
         print("已点击 Back to Facebook Settings 返回设置，再经 Home 确认回到首页并停止；浏览器保持打开")
     elif result.totp_done_status == 'clicked':
         print("已核对当前账号并单次点击 Done，已停止后续操作；2FA 启用结果尚待核查")

@@ -49,6 +49,24 @@ class AvatarFileTests(unittest.TestCase):
         self.assertEqual(self.store.check_available(), '1.png')
         self.assertEqual(self.store.reserve('example').filename, '1.png')
 
+    def test_cluster_reservation_uses_exact_central_picture_and_preserves_retry(self):
+        picture(self.images / '1.png')
+        picture(self.images / '2.png', 'red')
+        chosen = {'filename': '2.png', 'digest': hashlib.sha256((self.images / '2.png').read_bytes()).hexdigest()}
+        allocator = MagicMock(return_value=chosen)
+        with files.coordinated_images(allocator):
+            first = self.store.reserve('cluster-environment')
+            self.assertEqual(first.filename, '2.png')
+            self.assertEqual(first, self.store.reserve('cluster-environment'))
+        allocator.assert_called_with('avatar', 'cluster-environment')
+
+    def test_cluster_reservation_does_not_fall_back_when_missing_or_mismatched(self):
+        picture(self.images / '1.png')
+        for chosen in ({'filename': '2.png', 'digest': 'a' * 64}, {'filename': '1.png', 'digest': 'a' * 64}):
+            with self.subTest(chosen=chosen), files.coordinated_images(lambda *args: chosen):
+                with self.assertRaises(files.AvatarError):
+                    self.store.reserve('cluster-environment')
+
     def test_reserved_but_not_uploaded_picture_is_not_given_to_other_environment(self):
         picture(self.images / '1.png')
         picture(self.images / '2.png')
@@ -494,7 +512,7 @@ class AvatarFlowTests(unittest.TestCase):
         browser.contexts = [MagicMock()]
         browser.contexts[0].new_page.return_value = page
         playwright.chromium.connect_over_cdp.return_value = browser
-        with patch.object(upload, 'allow_facebook_notifications') as allow, patch.object(upload, 'environment_lock'), patch.object(upload, 'AvatarStore', return_value=store), patch.object(
+        with patch.object(upload, 'ensure_facebook_notifications_ready', return_value='ready') as ready, patch.object(upload, 'allow_facebook_notifications') as allow, patch.object(upload, 'environment_lock'), patch.object(upload, 'AvatarStore', return_value=store), patch.object(
                 profiles, 'AdsPowerProfileClient', return_value=client), patch.object(upload, 'sync_playwright') as factory, patch.object(
                 upload, 'bounded_browser_call', side_effect=lambda obj, method, timeout: getattr(obj, method)()), patch.object(
                 upload, 'open_own_profile') as navigate, patch.object(upload, 'upload_and_save_profile_picture', return_value='saved') as send:
@@ -502,6 +520,7 @@ class AvatarFlowTests(unittest.TestCase):
             self.assertEqual(upload.upload_avatar_in_environment('example-env', {'full_name': 'Example Surname'}), 'saved')
         client.start_environment.assert_called_once_with('example-env')
         allow.assert_called_once_with(browser.contexts[0])
+        ready.assert_called_once_with(page)
         client.create_profile.assert_not_called()
         store.reserve.assert_called_once_with('example-env')
         navigate.assert_called_once_with(page, 'Example Surname')

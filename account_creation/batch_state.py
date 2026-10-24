@@ -16,7 +16,7 @@ CREATION = {'pending', 'creating', 'uncertain', 'rejected', 'ready'}
 OUTCOMES = {'pending', 'running', 'failed', 'completed'}
 CLOSE = {'pending', 'closed'}
 TASK_COLUMNS = {'account', 'fingerprint', 'creation', 'environment', 'images_ready',
-                'outcome', 'close_state', 'token', 'reason', 'diagnostic', 'completed_on'}
+                'outcome', 'close_state', 'token', 'reason', 'diagnostic', 'completed_on', 'page_creation_result'}
 
 
 class BatchStateError(RuntimeError):
@@ -69,7 +69,11 @@ class BatchStore:
                     task_id TEXT PRIMARY KEY, account TEXT NOT NULL
                 )''')
                 connection.execute('PRAGMA user_version=3')
-            elif version != 3:
+                version = 3
+            if version == 3:
+                connection.execute("ALTER TABLE tasks ADD COLUMN page_creation_result TEXT NOT NULL DEFAULT ''")
+                connection.execute('PRAGMA user_version=4')
+            elif version != 4:
                 raise BatchStateError('批量索引版本不支持，请核查原记录')
             yield connection
             connection.commit()
@@ -100,7 +104,9 @@ class BatchStore:
                 ApiDiagnostic.decode(row['diagnostic'])
         except (ValueError, TypeError):
             raise BatchStateError('批量诊断记录无效，请核查；不会输出原文') from None
-        if (not HEX.fullmatch(row['account']) or not HEX.fullmatch(row['fingerprint'])
+        if (row['page_creation_result'] not in ('', '无法创建主页')
+                or row['page_creation_result'] and (row['outcome'] != 'completed' or row['completed_on'] is None)
+                or not HEX.fullmatch(row['account']) or not HEX.fullmatch(row['fingerprint'])
                 or row['creation'] not in CREATION or row['outcome'] not in OUTCOMES
                 or row['close_state'] not in CLOSE or row['images_ready'] not in (0, 1)
                 or (row['environment'] is not None and not ENVIRONMENT.fullmatch(row['environment']))
@@ -133,7 +139,7 @@ class BatchStore:
 
     def update(self, account, fingerprint, **changes):
         allowed = {'creation', 'environment', 'images_ready', 'outcome', 'close_state', 'token', 'reason',
-                   'diagnostic', 'completed_on'}
+                   'diagnostic', 'completed_on', 'page_creation_result'}
         if not changes or changes.keys() - allowed:
             raise BatchStateError('批量更新字段无效')
         with self.transaction() as db:
@@ -147,7 +153,8 @@ class BatchStore:
                     or old['close_state'] == 'closed' and new['close_state'] != 'closed'
                     or old['images_ready'] and not new['images_ready']
                     or old['completed_on'] is not None and new['completed_on'] != old['completed_on']
-                    or old['outcome'] == 'completed' and new['completed_on'] != old['completed_on']):
+                    or old['outcome'] == 'completed' and (new['completed_on'] != old['completed_on']
+                        or new['page_creation_result'] != old['page_creation_result'])):
                 raise BatchStateError('禁止回退已确认的环境或完成状态')
             if new['creation'] != old['creation'] and new['creation'] not in {
                     'pending': {'creating'}, 'rejected': {'creating'},
@@ -171,3 +178,17 @@ class BatchStore:
             if binding is not None and binding['account'] != account:
                 raise BatchStateError('队列任务已关联其他账号，请核查')
             db.execute('INSERT OR IGNORE INTO queue_tasks(task_id,account) VALUES (?,?)', (task_id, account))
+
+    def refresh_uncreated(self, account, previous_fingerprint, fingerprint):
+        """Change input only before a creation request; retain the original identity/history."""
+        if not all(isinstance(v, str) and HEX.fullmatch(v) for v in (account, previous_fingerprint, fingerprint)):
+            raise BatchStateError('任务摘要无效')
+        with self.transaction() as db:
+            row = self.validate(db.execute('SELECT * FROM tasks WHERE account=?', (account,)).fetchone())
+            if row is None:
+                return
+            if (row['fingerprint'] != previous_fingerprint or row['creation'] not in {'pending', 'rejected'}
+                    or row['environment'] is not None or row['images_ready'] or row['token']
+                    or row['outcome'] in {'running', 'completed'} or row['completed_on'] is not None):
+                raise BatchStateError('已开始创建的环境不能替换原资料')
+            db.execute('UPDATE tasks SET fingerprint=? WHERE account=?', (fingerprint, account))

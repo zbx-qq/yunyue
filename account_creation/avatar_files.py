@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import warnings
+from contextvars import ContextVar
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,9 +22,22 @@ FORMATS = {'png': 'PNG', 'jpg': 'JPEG', 'jpeg': 'JPEG', 'webp': 'WEBP', 'bmp': '
 MIME = {'PNG': 'image/png', 'JPEG': 'image/jpeg', 'WEBP': 'image/webp', 'BMP': 'image/bmp'}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 25_000_000
+MAX_SOURCE_PIXELS = 64_000_000
+UPLOAD_MAX_EDGE = 2048
 MAX_UPLOAD_ATTEMPTS = 3
 AVATAR_STATES = {'reserved', 'uploading', 'preview_ready', 'cancelled', 'saving', 'saved'}
 ASSIGNMENT_COLUMNS = {'environment', 'pool', 'filename', 'digest', 'status', 'attempts', 'expected_signature'}
+_COORDINATED_IMAGES = ContextVar('account_creation_coordinated_images', default=None)
+
+
+@contextmanager
+def coordinated_images(allocator):
+    """Only explicitly configured cluster callers use a central image reservation."""
+    token = _COORDINATED_IMAGES.set(allocator)
+    try:
+        yield
+    finally:
+        _COORDINATED_IMAGES.reset(token)
 
 
 class AvatarError(RuntimeError):
@@ -50,7 +64,7 @@ def _number(filename):
 
 
 def image_payload(path, expected_digest=None):
-    """实际解码验证图片，并上传同一份字节；不修改图片或检测水印。"""
+    """验证原图摘要；超尺寸图片仅在内存生成等比上传副本，原文件不变。"""
     try:
         _number(path.name)
         if path.is_symlink() or not path.is_file():
@@ -66,13 +80,23 @@ def image_payload(path, expected_digest=None):
             warnings.simplefilter('error', Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(content)) as picture:
                 if (picture.format != FORMATS[path.suffix[1:].lower()]
-                        or picture.width * picture.height > MAX_IMAGE_PIXELS
+                        or picture.width * picture.height > MAX_SOURCE_PIXELS
                         or getattr(picture, 'n_frames', 1) != 1):
                     raise AvatarError('头像格式、尺寸或帧数不符合要求，请检查顺序中的图片')
                 kind = picture.format
                 picture.verify()
             with Image.open(io.BytesIO(content)) as picture:
                 picture.load()
+                if picture.width * picture.height > MAX_IMAGE_PIXELS:
+                    picture.thumbnail((UPLOAD_MAX_EDGE, UPLOAD_MAX_EDGE), Image.Resampling.LANCZOS)
+                    if kind == 'JPEG' and picture.mode not in ('RGB', 'L'):
+                        picture = picture.convert('RGB')
+                    output = io.BytesIO()
+                    options = {'quality': 90} if kind in ('JPEG', 'WEBP') else {}
+                    picture.save(output, format=kind, **options)
+                    content = output.getvalue()
+                    if not content or len(content) > MAX_IMAGE_BYTES:
+                        raise AvatarError('头像上传副本为空或超过 20 MB，请检查顺序中的图片')
         return {'name': path.name, 'mimeType': MIME[kind], 'buffer': content}, digest
     except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise AvatarError('头像无法完整读取，请检查顺序中的图片；不会跳过或换图') from None
@@ -159,15 +183,28 @@ class AvatarStore:
     def reserve(self, environment_id):
         if not isinstance(environment_id, str) or not environment_id.strip():
             raise AvatarError('头像分配需要明确环境 ID')
-        return self._prepare(hashlib.sha256(environment_id.strip().encode('utf-8')).hexdigest())
+        allocator = _COORDINATED_IMAGES.get()
+        assigned = None
+        if allocator is not None:
+            kind = 'cover' if self.database.stem == 'covers' else 'avatar'
+            assigned = allocator(kind, environment_id)
+            if (not isinstance(assigned, dict) or set(assigned) != {'filename', 'digest'}
+                    or not isinstance(assigned['filename'], str)
+                    or Path(assigned['filename']).name != assigned['filename']
+                    or not isinstance(assigned['digest'], str)
+                    or not re.fullmatch(r'[a-f0-9]{64}', assigned['digest'])):
+                raise AvatarError('统一图片分配响应无效，未使用本地替代图片')
+        return self._prepare(hashlib.sha256(environment_id.strip().encode('utf-8')).hexdigest(), assigned=assigned)
 
-    def _prepare(self, environment):
+    def _prepare(self, environment, *, assigned=None):
         with self._transaction() as connection:
             row = connection.execute('SELECT pool, filename, digest, status FROM assignments WHERE environment=?', (environment,)).fetchone()
             if row is not None:
                 pool, filename, digest, status = row
                 if pool != self.pool or status not in AVATAR_STATES:
                     raise AvatarError('该环境已有其他目录或异常状态的头像分配，请人工核查')
+                if assigned and (filename, digest) != (assigned['filename'], assigned['digest']):
+                    raise AvatarError('统一分配与原图片断点不一致，保留原分配')
                 _number(filename)
                 image_payload(self.directory / filename, digest)
                 return AvatarReservation(pool, environment, filename, digest)
@@ -184,8 +221,13 @@ class AvatarStore:
             candidates = self._candidates()
             if not candidates:
                 raise AvatarError('没有可用数字编号头像，请检查图片目录')
-            selected = next((p for p in candidates if _number(p.name) > last), candidates[0])
-            _, digest = image_payload(selected)
+            if assigned:
+                selected = next((p for p in candidates if p.name == assigned['filename']), None)
+                if selected is None:
+                    raise AvatarError('统一分配的图片在本机缺失，不替换其他图片')
+            else:
+                selected = next((p for p in candidates if _number(p.name) > last), candidates[0])
+            _, digest = image_payload(selected, assigned['digest'] if assigned else None)
             if environment is None:
                 return selected.name
             connection.execute('INSERT INTO assignments (environment,pool,filename,digest,status) VALUES (?,?,?,?,?)',

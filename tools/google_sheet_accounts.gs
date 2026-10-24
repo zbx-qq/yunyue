@@ -1,4 +1,4 @@
-/** Google Sheets API v5. A=email B=password C=name D=SOCKS5 E=status F=AdsPower编号 G=完成日期. */
+/** Google Sheets API v5. A=email B=password C=name D=SOCKS5 E=status F=AdsPower编号 G=完成日期 H=Page. */
 const SPREADSHEET_ID = "YOUR_SPREADSHEET_ID";
 const SHEET_NAME = "Sheet1";
 const API_VERSION = "v5";
@@ -38,12 +38,12 @@ function completionDate(value) {
 
 function publicRow(row, number) {
   return {rowNumber: number, email: row[0], name: row[2], status: row[4], adsPowerId: row[5],
-    completed_on: completionDate(row[6])};
+    completed_on: completionDate(row[6]), page_creation_result: row[7] === "无法创建主页" ? row[7] : ""};
 }
 
 function listRows(sheet, data, pending) {
   const last = sheet.getLastRow();
-  const values = last < 2 ? [] : sheet.getRange(2, 1, last - 1, 7).getDisplayValues();
+  const values = last < 2 ? [] : sheet.getRange(2, 1, last - 1, Math.min(8, sheet.getMaxColumns())).getDisplayValues();
   const counts = new Map();
   values.forEach(row => {
     const email = normalizeEmail(row[0]);
@@ -75,7 +75,8 @@ function updateRow(sheet, data) {
   if (typeof data.email !== "string" || !data.email.trim()) return failure("invalid_email", "email required");
   const updates = data.updates;
   if (!updates || typeof updates !== "object" || Array.isArray(updates) ||
-      Object.keys(updates).length !== 2 || !Object.prototype.hasOwnProperty.call(updates, "adsPowerId") ||
+      Object.keys(updates).some(key => !["adsPowerId", "completed_on", "page_creation_result"].includes(key)) ||
+      !Object.prototype.hasOwnProperty.call(updates, "adsPowerId") ||
       !Object.prototype.hasOwnProperty.call(updates, "completed_on")) {
     return failure("invalid_fields", "adsPowerId and completed_on required; status is read-only");
   }
@@ -84,6 +85,10 @@ function updateRow(sheet, data) {
     return failure("invalid_number", "adsPowerId must be the positive AdsPower serial_number");
   }
   const completed = updates.completed_on;
+  const hasPageResult = Object.prototype.hasOwnProperty.call(updates, "page_creation_result");
+  if (hasPageResult && updates.page_creation_result !== "无法创建主页") {
+    return failure("invalid_page_result", "Unsupported page creation result");
+  }
   if (typeof completed !== "string" || completionDate(completed) !== completed) {
     return failure("invalid_date", "completed_on must be the actual completion date YYYY-MM-DD");
   }
@@ -108,19 +113,42 @@ function updateRow(sheet, data) {
     if (existingDate && completionDate(existingDate) !== completed) {
       return failure("date_conflict", "Existing completion date differs; manual check required");
     }
-    if (!existing || !existingDate) {
+    let existingPage = "";
+    if (hasPageResult) {
+      if (sheet.getMaxColumns() >= 8) {
+        const header = sheet.getRange(1, 8, 1, 1).getDisplayValues()[0][0].trim();
+        existingPage = sheet.getRange(rowNumber, 8, 1, 1).getDisplayValues()[0][0].trim();
+        if ((header && header !== "Page" && header !== "主页创建结果") ||
+            (existingPage && existingPage !== updates.page_creation_result)) {
+          return failure("page_result_conflict", "Column H or page result differs; no changes made");
+        }
+        if (!header && last >= 2 && sheet.getRange(2, 8, last - 1, 1).getDisplayValues()
+              .some(row => row[0].trim() && row[0].trim() !== "无法创建主页")) {
+          return failure("page_result_conflict", "Column H contains unrelated data; no changes made");
+        }
+      } else {
+        sheet.insertColumnsAfter(sheet.getMaxColumns(), 8 - sheet.getMaxColumns());
+      }
+      if (!sheet.getRange(1, 8, 1, 1).getDisplayValues()[0][0].trim()) {
+        sheet.getRange(1, 8, 1, 1).setValues([["Page"]]);
+      }
+    }
+    if (!existing || !existingDate || hasPageResult && !existingPage) {
       // Interpret the provided calendar day in the sheet's own timezone, never the retry clock.
       const dateValue = Utilities.parseDate(completed, sheet.getParent().getSpreadsheetTimeZone(), "yyyy-MM-dd");
       sheet.getRange(rowNumber, 7, 1, 1).setNumberFormat('yyyy"年"m"月"d"日"');
-      sheet.getRange(rowNumber, 6, 1, 2).setValues([[number, dateValue]]);
+      sheet.getRange(rowNumber, 6, 1, hasPageResult ? 3 : 2)
+        .setValues([hasPageResult ? [number, dateValue, updates.page_creation_result] : [number, dateValue]]);
       SpreadsheetApp.flush();
     }
-    const after = sheet.getRange(rowNumber, 1, 1, 7).getDisplayValues()[0];
-    if (normalizeEmail(after[0]) !== normalizeEmail(data.email) || after[5].trim() !== number || completionDate(after[6]) !== completed) {
+    const after = sheet.getRange(rowNumber, 1, 1, Math.min(8, sheet.getMaxColumns())).getDisplayValues()[0];
+    if (normalizeEmail(after[0]) !== normalizeEmail(data.email) || after[5].trim() !== number || completionDate(after[6]) !== completed ||
+        hasPageResult && after[7] !== updates.page_creation_result) {
       return failure("verification_failed", "Write not confirmed; retry result only");
     }
     return Object.assign(resultBase(), {success: true, sheet: SHEET_NAME,
-      updatedFields: ["adsPowerId", "completed_on"], row: publicRow(after, rowNumber)});
+      updatedFields: hasPageResult ? ["adsPowerId", "completed_on", "page_creation_result"] : ["adsPowerId", "completed_on"],
+      row: publicRow(after, rowNumber)});
   } finally {
     lock.releaseLock();
   }
