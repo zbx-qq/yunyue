@@ -161,6 +161,26 @@ class ClusterTests(unittest.TestCase):
             self.store.result('node78', task['task_id'], {'outcome': 'completed', 'serial': '42',
                 'completed_on': '2026-10-23'})
 
+    def test_ad_id_is_saved_with_result_and_delivered_without_business_replay(self):
+        task = self.claim('node78')[0]
+        value = '12345678901234567890'
+        self.store.result('node78', task['task_id'], {'outcome': 'completed', 'serial': '42',
+            'environment': 'fixture-env', 'completed_on': '2026-10-23',
+            'ad_account': {'status': 'verified', 'account_id': value, 'reason': ''}})
+        coordinator = Coordinator({'google': {}}, store=self.store)
+        with patch('task_queue.account_cluster.SheetClient') as sheet:
+            sheet.return_value.write_ad_account_id.side_effect = [SheetError('fixture'), None]
+            coordinator.deliver()
+            with self.store.tx() as db:
+                self.assertEqual(db.execute('SELECT state FROM tasks WHERE id=?', (task['task_id'],)).fetchone()[0], 'completed')
+                ad = db.execute('SELECT environment,account_id FROM ad_account_results WHERE task_id=?', (task['task_id'],)).fetchone()
+                self.assertEqual(tuple(ad), ('fixture-env', value))
+            with patch('task_queue.account_cluster.time.time', return_value=time.time() + 31):
+                coordinator.deliver()
+            self.assertEqual(sheet.return_value.write_ad_account_id.call_count, 2)
+            with self.store.tx() as db:
+                self.assertEqual(db.execute('SELECT state FROM tasks WHERE id=?', (task['task_id'],)).fetchone()[0], 'reported')
+
     def test_close_pending_writeback_preserves_original_close_only_retry(self):
         tasks = self.claim('node78')
         first = tasks[0]

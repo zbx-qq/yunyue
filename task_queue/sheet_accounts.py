@@ -146,7 +146,8 @@ class SheetClient:
             code = result.get('error_code') if isinstance(result, dict) else None
             known = {'duplicate_email', 'email_not_found', 'number_conflict', 'invalid_number',
                      'unauthorized', 'busy', 'internal', 'unsupported_action',
-                     'invalid_date', 'date_conflict', 'invalid_page_result', 'page_result_conflict'}
+                     'invalid_date', 'date_conflict', 'invalid_page_result', 'page_result_conflict',
+                     'invalid_ad_id', 'ad_id_conflict', 'sheet_schema', 'schema_changed', 'verification_failed'}
             raise SheetError('Google 接口拒绝：' + (code if code in known else '请检查部署版本和服务端执行日志'))
         if result.get('apiVersion') != 'v5' or result.get('source') != self.source:
             raise SheetError('Google 接口版本或表格来源不一致')
@@ -184,6 +185,77 @@ class SheetClient:
                 raise SheetError('表格分页不完整，本次未导入')
             if not more or reached:
                 return records
+
+    def read_account(self, email):
+        data = self.call('read', email=email_key(email), limit=2, offset=0)
+        rows = data.get('rows')
+        if 'ad_account_id' not in data.get('features', []):
+            rows = [row for row in self.read_rows() if email_key(row.get('email')) == email_key(email)]
+            if len(rows) != 1:
+                raise SheetError('补采邮箱未能唯一核对')
+            return rows[0]
+        if (not isinstance(rows, list) or len(rows) != 1 or data.get('total') != 1 or data.get('hasMore') is not False
+                or email_key(rows[0].get('email')) != email_key(email)):
+            raise SheetError('请发布广告 ID 回填脚本，或核对唯一邮箱')
+        return rows[0]
+
+    def read_rows(self):
+        rows, seen, offset, total, previous = [], set(), 0, None, 1
+        while True:
+            data = self.call('read', limit=100, offset=offset)
+            page, count, more = data.get('rows'), data.get('total'), data.get('hasMore')
+            if (not isinstance(page, list) or type(count) is not int or type(more) is not bool
+                    or count < 0 or len(page) > 100 or data.get('offset') != offset
+                    or total is not None and count != total):
+                raise SheetError('表格分页变化，停止补采')
+            total = count
+            for row in page:
+                key = email_key(row.get('email'))
+                number = row.get('rowNumber')
+                if key in seen or type(number) is not int or number <= previous:
+                    raise SheetError('表格邮箱重复或行号顺序无效，停止补采')
+                seen.add(key)
+                previous = number
+                rows.append(row)
+            offset += len(page)
+            if offset > total or more and (not page or offset >= total) or not more and offset != total:
+                raise SheetError('表格分页不完整，停止补采')
+            if not more:
+                return rows
+
+    def write_page_result(self, email, environment_serial, value):
+        if value not in ('','无法创建主页'):
+            raise SheetError('主页结果无效')
+        current=self.read_account(email)
+        expected=str(current.get('adsPowerId','')).strip()
+        if expected and (environment_serial is None or expected != serial_number(str(environment_serial))):
+            raise SheetError('主页回填的原环境编号不匹配')
+        result=self.call('update_page',email=email_key(email),expected_serial=expected,
+                         expected_page_result=current.get('page_creation_result',''),page_creation_result=value)
+        row=result.get('row')
+        if (not isinstance(row,dict) or email_key(row.get('email'))!=email_key(email)
+                or str(row.get('adsPowerId','')).strip()!=expected or row.get('page_creation_result')!=value
+                or result.get('updatedFields')!=['page_creation_result']):
+            raise SheetError('主页结果未得到一致回读，只能重试回填')
+
+    def write_failed_ad_account_id(self, email, value, environment_serial):
+        """Only fill accountId; accept an empty sheet serial or the verified original environment serial."""
+        row = self.read_account(email)
+        expected = str(row.get('adsPowerId', '')).strip()
+        if expected and (environment_serial is None or expected != serial_number(environment_serial)):
+            raise SheetError('广告账户回填的原环境编号不匹配')
+        self.write_ad_account_id(email, value, expected)
+
+    def write_ad_account_id(self, email, value, expected_serial):
+        from account_creation.ad_account_id import account_id
+        value = account_id(value)
+        number = '' if expected_serial == '' else serial_number(expected_serial)
+        result = self.call('update_ad_id', email=email_key(email), ad_account_id=value, expected_serial=number)
+        row = result.get('row')
+        if (not isinstance(row, dict) or email_key(row.get('email')) != email_key(email)
+                or row.get('ad_account_id') != value or str(row.get('adsPowerId', '')).strip() != number
+                or result.get('updatedFields') != ['ad_account_id']):
+            raise SheetError('广告账户 ID 未得到一致回读，只能重试回填')
 
     def write_result(self, email, number, completed_on, *, page_creation_result=''):
         number = serial_number(number)

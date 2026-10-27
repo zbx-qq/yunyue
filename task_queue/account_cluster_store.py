@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import re
 from pathlib import Path
 import secrets
 import sqlite3
@@ -53,6 +54,12 @@ class ClusterStore:
                     filename TEXT NOT NULL,digest TEXT NOT NULL,at REAL NOT NULL,
                     PRIMARY KEY(node,environment,kind));
                 CREATE TABLE IF NOT EXISTS pending_closures(task_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS ad_account_results(
+                    task_id TEXT PRIMARY KEY,environment TEXT NOT NULL,status TEXT NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS ad_account_writebacks(
+                    task_id TEXT PRIMARY KEY,account_id TEXT NOT NULL,
+                    next_report REAL NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS recovery(
                     task_id TEXT PRIMARY KEY,mode TEXT NOT NULL DEFAULT 'verify',
                     phase TEXT NOT NULL DEFAULT 'manual',rounds INTEGER NOT NULL DEFAULT 0,close_rounds INTEGER NOT NULL DEFAULT 0,
@@ -61,6 +68,8 @@ class ClusterStore:
                     failure_state TEXT NOT NULL DEFAULT 'failed');
                 CREATE INDEX IF NOT EXISTS recovery_phase_time ON recovery(phase,next_at);
             ''')
+            from task_queue.account_pipeline import initialize
+            initialize(db)
             if 'close_rounds' not in {r[1] for r in db.execute('PRAGMA table_info(recovery)')}:
                 db.execute('ALTER TABLE recovery ADD COLUMN close_rounds INTEGER NOT NULL DEFAULT 0')
             if version == 1:
@@ -210,6 +219,7 @@ class ClusterStore:
               (? AND r.phase='waiting' AND r.next_at<=?
                 AND t.state IN ('retry_wait','failed','review','close_pending','pending'))
               OR (? AND t.state='pending' AND r.task_id IS NULL AND t.row_number BETWEEN ? AND ?))
+            AND NOT EXISTS(SELECT 1 FROM pipeline_environment_locks l WHERE l.parent_id=t.id OR l.environment=t.environment)
             ORDER BY CASE WHEN r.window_closed=0 THEN 0 WHEN r.task_id IS NOT NULL THEN 1 ELSE 2 END,
               r.next_at,t.row_number,t.id''',
             (node, settings['recovery_enabled'], self.clock(), settings['enabled'],
@@ -263,6 +273,10 @@ class ClusterStore:
                            'recovery_round': recovery['rounds'] if recovery else 0,
                            'previous_state': recovery['failure_state'] if recovery else '',
                            'serial': r['serial'], 'completed_on': r['completed_on'], 'page_result': r['page_result']})
+            ad=db.execute("SELECT account_id FROM ad_account_results WHERE task_id=? AND status='verified' AND environment=?",
+                          (r['id'],r['environment'])).fetchone()
+            if ad:
+                result[-1]['known_ad_account_id']=ad['account_id']
         return result
 
     def active(self, node):
@@ -279,6 +293,8 @@ class ClusterStore:
                 raise ClusterError('任务未分配给当前机器')
             if environment and r['environment'] and r['environment'] != environment:
                 raise ClusterError('禁止替换任务原环境')
+            if environment and db.execute('SELECT 1 FROM pipeline_environment_locks WHERE environment=?',(environment,)).fetchone():
+                raise ClusterError('原环境正由主页或采集队列占用')
             if serial and r['serial'] and str(serial) != str(r['serial']):
                 raise ClusterError('浏览器序号与原环境记录不一致')
             db.execute("UPDATE tasks SET state='running',environment=COALESCE(environment,?),stage=COALESCE(?,stage),reason=COALESCE(?,reason),updated=? WHERE id=?",
@@ -323,6 +339,24 @@ class ClusterStore:
                 raise ClusterError('完成结果缺少原环境')
             if r['environment'] and env != r['environment']:
                 raise ClusterError('结果环境与原环境不一致')
+            ad = payload.get('ad_account')
+            if ad is not None:
+                from account_creation.ad_account_id import account_id
+                if (not isinstance(ad, dict) or not env or ad.get('status') not in {'verified', 'unavailable', 'reading'}
+                        or not isinstance(ad.get('reason', ''), str)
+                        or not re.fullmatch(r'[a-z_]{0,80}', ad.get('reason', ''))):
+                    raise ClusterError('广告账户结果无效')
+                value = account_id(ad.get('account_id')) if ad['status'] == 'verified' else ''
+                if ad['status'] != 'verified' and ad.get('account_id'):
+                    raise ClusterError('广告账户结果未核实')
+                old = db.execute('SELECT * FROM ad_account_results WHERE task_id=?', (task,)).fetchone()
+                if old and (old['environment'] != env or old['account_id'] and old['account_id'] != value):
+                    raise ClusterError('广告账户结果冲突')
+                db.execute('INSERT OR REPLACE INTO ad_account_results VALUES (?,?,?,?,?)',
+                           (task, env, ad['status'], value, ad.get('reason', '')))
+                if ad['status'] == 'verified' and outcome not in {'completed', 'close_pending'}:
+                    db.execute('INSERT OR IGNORE INTO ad_account_writebacks(task_id,account_id) VALUES (?,?)',
+                               (task, value))
             state = 'completed' if outcome in {'completed', 'close_pending'} else ('failed' if outcome == 'failed' else 'review')
             if outcome == 'close_pending':
                 db.execute('INSERT OR IGNORE INTO pending_closures VALUES (?)', (task,))
@@ -371,9 +405,13 @@ class ClusterStore:
             raise ClusterError('请选择要恢复的任务')
         with self.tx() as db:
             rows = list(db.execute("SELECT t.*,r.mode,r.rounds,r.window_closed FROM tasks t LEFT JOIN recovery r ON r.task_id=t.id WHERE t.state IN ('failed','review','close_pending','retry_wait')"))
-            queued = skipped = 0
+            queued = skipped = routed = 0
             for r in rows:
                 if tasks is not None and r['id'] not in tasks:
+                    continue
+                personal=db.execute('SELECT personal_complete FROM pipeline_accounts WHERE task_id=?',(r['id'],)).fetchone()
+                if personal and personal[0] and r['window_closed'] != 0 and r['state'] != 'close_pending':
+                    routed+=1
                     continue
                 if not r['owner'] or not r['payload'] or r['mode'] == 'manual' and r['window_closed'] != 0:
                     skipped += 1
@@ -387,7 +425,7 @@ class ClusterStore:
                 queued += 1
             if queued:
                 self._set(db, 'recovery_enabled', True)
-            return {'queued': queued, 'skipped': skipped}
+            return {'queued': queued, 'skipped': skipped, 'routed':routed}
 
     def inventory(self, items, cursors=None):
         with self.tx() as db:
@@ -439,7 +477,8 @@ class ClusterStore:
             page = min(page, pages)
             tasks = [dict(r) for r in db.execute('''SELECT t.id,row_number,state,owner,environment,serial,stage,reason,
                 completed_on,page_result,updated,r.mode AS recovery_mode,r.phase AS recovery_phase,
-                r.rounds AS recovery_rounds,r.next_at AS next_retry,r.window_closed,r.evidence,r.note AS recovery_note
+                r.rounds AS recovery_rounds,r.next_at AS next_retry,r.window_closed,r.evidence,r.note AS recovery_note,
+                COALESCE((SELECT personal_complete FROM pipeline_accounts a WHERE a.task_id=t.id),0) AS personal_complete
                 FROM tasks t LEFT JOIN recovery r ON r.task_id=t.id WHERE ''' + where +
                 ' ORDER BY updated DESC,t.id LIMIT 500 OFFSET ?', ((page - 1) * 500,))]
             events = [{**dict(r), 'details': json.loads(r['details'])} for r in db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')]
@@ -448,4 +487,5 @@ class ClusterStore:
                     'recovery_counts': dict(db.execute('SELECT phase,count(*) FROM recovery GROUP BY phase')),
                     'automatic_recovery': False, 'recovery_limit': None, 'recovery_delay_seconds': 0,
                     'counts': dict(db.execute('SELECT state,count(*) FROM tasks GROUP BY state')),
+                    'personal_completed':db.execute("SELECT count(*) FROM tasks t WHERE state IN ('reported','completed','close_pending') OR EXISTS(SELECT 1 FROM pipeline_accounts a WHERE a.task_id=t.id AND a.personal_complete=1)").fetchone()[0],
                     'per_node_limit': 3, 'total_limit': 9, 'retry_seconds': 15, 'batch_pause_seconds': 10}

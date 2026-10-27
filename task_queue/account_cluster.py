@@ -78,6 +78,110 @@ class Coordinator:
         self.source_factory = source_factory
         self.claim_lock = threading.RLock()
         self.stopping = threading.Event()
+        from task_queue.account_pipeline import Pipeline
+        self.pipeline = Pipeline(self)
+
+    def original_node_call(self,node,path,data):
+        details=self.config['nodes'].get(node)
+        if not details:
+            raise ClusterError('原节点未配置')
+        with requests.Session() as session:
+            session.trust_env=False
+            response=session.post(details['url']+path,json=data,
+                headers={'Authorization':'Bearer '+details['token']},verify=self.config['tls_certificate'],timeout=(5,30))
+            if response.status_code!=200:
+                raise ClusterError('原节点暂时无法核查')
+            return response.json()
+
+    def prepare_followups(self,kind=None):
+        if kind is not None and kind not in {'page','ad'}:
+            raise ClusterError('队列无效')
+        sheet=SheetClient(**self.config['google'])
+        sources={email_key(r['email']):r for r in sheet.read_rows()}
+        by_task={'account-'+hashlib.sha256((sheet.source+'\0'+email).encode()).hexdigest():row for email,row in sources.items()}
+        row_updates=self.pipeline.sync_sheet_rows({task:row['rowNumber'] for task,row in by_task.items()
+                                                   if type(row.get('rowNumber')) is int})
+        with self.store.tx() as db:
+            scope=self.pipeline.settings(db)
+            tasks=[dict(r) for r in db.execute('''SELECT t.*,r.window_closed FROM tasks t
+                LEFT JOIN recovery r ON r.task_id=t.id WHERE t.environment IS NOT NULL
+                AND t.state NOT IN ('assigned','running')''')]
+        grouped={};blocked=prepared=outside=0
+        for task in tasks:
+            source=by_task.get(task['id'])
+            if source is None:
+                blocked+=1;continue
+            if kind is not None:
+                start,end=scope[kind+'_start_row'],scope[kind+'_end_row']
+                number=source.get('rowNumber',task['row_number'])
+                included=start is None or type(number) is int and start<=number<=end
+                if not included:
+                    outside+=1;continue
+            # A source-bound task ID uniquely identifies an email; names are verified by the original node.
+            grouped.setdefault(task['owner'],[]).append((task,source))
+        for owner,items in grouped.items():
+            for offset in range(0,len(items),100):
+                part=items[offset:offset+100]
+                try:
+                    response=self.original_node_call(owner,'/pipeline/proofs',{'items':[
+                        {'id':t['id'],'environment':t['environment'],'email':s['email'],'name':s['name']} for t,s in part]})
+                    proofs={r['id']:r.get('proof') for r in response.get('results',[])}
+                except Exception:
+                    blocked+=len(part);continue
+                for task,source in part:
+                    try:
+                        if not proofs.get(task['id']):
+                            raise ClusterError('原断点未核对')
+                        proof=proofs[task['id']]
+                        if kind=='ad' and not proof.get('source_closed') and task.get('window_closed')!=1:
+                            closed=self.original_node_call(owner,'/pipeline/source-closed',{'environment':task['environment']})
+                            if closed.get('closed') is True:proof={**proof,'source_closed':True}
+                        self.pipeline.register(task,source,proof);prepared+=1
+                    except Exception:
+                        blocked+=1
+        if kind=='ad':self.pipeline.refresh_ad_eligibility()
+        return {'prepared':prepared,'blocked':blocked,'outside_scope':outside,'row_updates':row_updates}
+
+    def refresh_ad_closures(self):
+        """Reconcile stale closure flags from authenticated original-node observations only."""
+        with self.store.tx() as db:
+            rows=[dict(r) for r in db.execute('''SELECT a.task_id,a.environment,a.owner,
+                COALESCE(a.sheet_row,t.row_number) AS effective_row FROM pipeline_accounts a JOIN tasks t ON t.id=a.task_id
+                WHERE a.source_closed=0 AND a.environment=t.environment AND a.owner=t.owner
+                AND t.state NOT IN ('assigned','running')''') if self.pipeline.in_scope('ad',r['effective_row'],db)]
+        confirmed=0
+        for row in rows:
+            try:
+                if self.original_node_call(row['owner'],'/pipeline/source-closed',{'environment':row['environment']}).get('closed') is not True:
+                    continue
+                with self.store.tx() as db:
+                    live=db.execute('SELECT * FROM tasks WHERE id=?',(row['task_id'],)).fetchone()
+                    if (not live or live['state'] in {'assigned','running'} or live['environment']!=row['environment']
+                            or live['owner']!=row['owner'] or self.pipeline.blocked(row['task_id'],db)):continue
+                    confirmed+=db.execute('UPDATE pipeline_accounts SET source_closed=1 WHERE task_id=? AND environment=?',
+                                          (row['task_id'],row['environment'])).rowcount
+            except Exception:continue
+        return {'checked':len(rows),'confirmed_closed':confirmed}
+
+    def claim_followup(self,kind,worker,*,slot=0):
+        from task_queue.account_pipeline import AD_CAPACITY
+        if type(slot) is not int or not 0<=slot<(AD_CAPACITY if kind=='ad' else 1):
+            raise ClusterError('队列窗口编号无效')
+        with self.store.tx() as db:
+            if not self.pipeline.settings(db)[kind+'_enabled']:
+                return None
+            existing=db.execute("SELECT 1 FROM pipeline_jobs WHERE worker=? AND state='assigned' AND claim_slot=?",(worker,slot)).fetchone()
+            candidates=[dict(r) for r in self.pipeline.candidates(kind,db,limit=20)]
+        if existing:
+            return self.pipeline.claim(kind,worker,slot=slot)
+        eligible=set()
+        for row in candidates:
+            try:
+                if self.original_node_call(row['source_owner'],'/pipeline/source-closed',{'environment':row['environment']}).get('closed') is True:
+                    eligible.add(row['parent_id']);break
+            except Exception:
+                continue
+        return self.pipeline.claim(kind,worker,eligible=eligible,slot=slot)
 
     def source(self):
         return self.source_factory(self.config['google'], self.config['shifter'], self.store.settings())
@@ -130,6 +234,15 @@ class Coordinator:
                 payload = self.store.cipher.open(row['payload'], row['id'])
                 sheet.write_result(payload['email'], row['serial'], row['completed_on'], page_creation_result=row['page_result'])
                 with self.store.tx() as db:
+                    ad = db.execute('SELECT * FROM ad_account_results WHERE task_id=?', (row['id'],)).fetchone()
+                if ad and ad['status'] == 'verified':
+                    if ad['environment'] != row['environment']:
+                        raise ClusterError('广告账户环境绑定不一致')
+                    sheet.write_ad_account_id(payload['email'], ad['account_id'], row['serial'])
+                    with self.store.tx() as db:
+                        db.execute("UPDATE pipeline_jobs SET state='completed' WHERE parent_id=? AND kind='ad' AND state='linked_delivery'",(row['id'],))
+                with self.store.tx() as db:
+                    db.execute('DELETE FROM ad_account_writebacks WHERE task_id=?', (row['id'],))
                     close_pending = db.execute('SELECT 1 FROM pending_closures WHERE task_id=?', (row['id'],)).fetchone()
                     db.execute("UPDATE tasks SET state=?,payload=CASE WHEN ? THEN payload ELSE NULL END,updated=? WHERE id=? AND state='completed'",
                                ('close_pending' if close_pending else 'reported', bool(close_pending), time.time(), row['id']))
@@ -138,6 +251,32 @@ class Coordinator:
                 with self.store.tx() as db:
                     db.execute('UPDATE tasks SET report_attempts=report_attempts+1,next_report=? WHERE id=?', (time.time() + 30, row['id']))
                 self.store.event('writeback_pending', node=row['owner'], row=row['row_number'])
+        self.deliver_failed_ad_ids(sheet)
+        self.pipeline.deliver(sheet)
+
+    def deliver_failed_ad_ids(self, sheet):
+        # Separate durable writeback queue: a captured ID never turns a failed task into success.
+        with self.store.tx() as db:
+            rows = [dict(r) for r in db.execute('''SELECT t.id,t.payload,t.environment,t.serial,t.owner,t.row_number,
+                a.environment AS ad_environment,a.account_id,w.account_id AS pending_id FROM tasks t
+                JOIN ad_account_results a ON a.task_id=t.id JOIN ad_account_writebacks w ON w.task_id=t.id
+                WHERE t.state IN ('failed','review') AND a.status='verified' AND w.next_report<=?''', (time.time(),))]
+        for row in rows:
+            try:
+                if row['environment'] != row['ad_environment'] or row['account_id'] != row['pending_id']:
+                    raise ClusterError('广告账户环境绑定不一致')
+                payload = self.store.cipher.open(row['payload'], row['id'])
+                sheet.write_failed_ad_account_id(payload['email'], row['account_id'], row['serial'])
+                with self.store.tx() as db:
+                    db.execute("UPDATE pipeline_jobs SET state='completed' WHERE parent_id=? AND kind='ad' AND state='linked_delivery'",(row['id'],))
+                    db.execute('DELETE FROM ad_account_writebacks WHERE task_id=? AND account_id=?',
+                               (row['id'], row['account_id']))
+                self.store.event('ad_id_reported', node=row['owner'], row=row['row_number'])
+            except Exception:
+                with self.store.tx() as db:
+                    db.execute('UPDATE ad_account_writebacks SET attempts=attempts+1,next_report=? WHERE task_id=?',
+                               (time.time() + 30, row['id']))
+                self.store.event('ad_id_writeback_pending', node=row['owner'], row=row['row_number'])
 
     def background(self):
         while not self.stopping.wait(15):
@@ -170,9 +309,12 @@ def create_app(coordinator):
     def authenticate():
         if request.path in {'/login', '/health'}:
             return
-        if request.path.startswith('/worker/'):
+        if request.path.startswith(('/worker/','/page-worker/','/ad-worker/')):
             if worker_id() is None:
                 return jsonify(error='节点认证失败'), 401
+            expected='node13' if request.path.startswith('/page-worker/') else 'node201' if request.path.startswith('/ad-worker/') else None
+            if expected and worker_id()!=expected or not expected and worker_id() in {'node13','node201'}:
+                return jsonify(error='节点业务入口不匹配'),403
             return
         if not config.get('dashboard_login_required', True):
             if not session.get('csrf'):
@@ -237,8 +379,59 @@ def create_app(coordinator):
         else:
             # Stop controls must not wait behind a slow Google request.
             store.control(action, data.get('node'))
+            if action in {'pause','stop'}:
+                coordinator.pipeline.control('stop_all' if action=='stop' else 'pause_all')
         store.event('control_' + str(action), node=data.get('node'))
         return jsonify(ok=True)
+
+    @app.get('/api/pipeline')
+    def pipeline_status():
+        try:
+            page=int(request.args.get('page','1'))
+        except ValueError:
+            raise ClusterError('页码无效') from None
+        return jsonify(coordinator.pipeline.snapshot(page,request.args.get('kind','page')))
+
+    @app.post('/api/pipeline/control')
+    def pipeline_control():
+        data=request.get_json() or {};action=data.get('action')
+        if action=='prepare':
+            return jsonify(ok=True,**coordinator.prepare_followups(data.get('kind')))
+        if action=='page_prepare':
+            coordinator.pipeline.prepare_page(data.get('parent_id'),page_name=data.get('page_name'),
+                sync_confirmed=data.get('sync_confirmed') is True,not_before=data.get('not_before',0))
+        elif action=='start_all':
+            features=SheetClient(**config['google']).call('read',limit=1).get('features',[])
+            if not {'page_result','ad_account_id'}<=set(features):
+                raise ClusterError('请先更新并发布主页及广告ID回填脚本')
+            store.control('start')
+            coordinator.pipeline.control('start','page');coordinator.pipeline.control('start','ad')
+        else:
+            if action=='start':
+                feature='page_result' if data.get('kind')=='page' else 'ad_account_id'
+                if feature not in SheetClient(**config['google']).call('read',limit=1).get('features',[]):
+                    raise ClusterError('请先更新并发布对应回填脚本')
+            coordinator.pipeline.control(action,data.get('kind'),data.get('tasks'),rate=data.get('rate',0),
+                                         start=data.get('start'),end=data.get('end'))
+        store.event('pipeline_'+str(action))
+        return jsonify(ok=True)
+
+    def followup_route(kind):
+        operation=request.path.rsplit('/',1)[-1];data=request.get_json() or {}
+        if operation=='claim':
+            return jsonify(task=coordinator.claim_followup(kind,worker_id(),slot=data.get('slot',0)))
+        if operation=='lease':
+            return jsonify(coordinator.pipeline.lease(kind,worker_id(),data))
+        if operation=='heartbeat':
+            return jsonify(coordinator.pipeline.heartbeat(kind,worker_id(),data))
+        if operation in {'cleanup','closed'}:
+            return jsonify(coordinator.pipeline.cleanup(kind,worker_id(),data,closed=operation=='closed'))
+        return jsonify(coordinator.pipeline.result(kind,worker_id(),data))
+
+    for kind,prefix in [('page','page-worker'),('ad','ad-worker')]:
+        for operation in ('claim','lease','result','heartbeat','cleanup','closed'):
+            app.add_url_rule('/'+prefix+'/'+operation,endpoint=prefix+'_'+operation,
+                             view_func=lambda k=kind:followup_route(k),methods=['POST'])
 
     @app.get('/api/screenshot/<task>')
     def screenshot(task):
@@ -336,6 +529,17 @@ def create_app(coordinator):
     def result():
         data = request.get_json() or {}
         store.result(worker_id(), data.get('task_id'), data)
+        if isinstance(data.get('pipeline_proof'),dict):
+            try:
+                with store.tx() as db:
+                    row=dict(db.execute('SELECT * FROM tasks WHERE id=?',(data['task_id'],)).fetchone())
+                if row['payload']:
+                    source=store.cipher.open(row['payload'],row['id'])
+                    coordinator.pipeline.register(row,{'email':source['email'],'name':source['config']['full_name']},data['pipeline_proof'])
+                    if data['pipeline_proof'].get('personal_complete'):
+                        store.event('personal_completed',node=worker_id(),row=row['row_number'],task_id=row['id'])
+            except Exception:
+                store.event('pipeline_source_pending',node=worker_id(),row=data.get('row'))
         store.event('result', node=worker_id(), row=data.get('row'), outcome=data.get('outcome'))
         return jsonify(ok=True)
 
@@ -378,6 +582,7 @@ def main():
     coordinator = Coordinator(config)
     # Deployment never restores production automatically, including after a machine reboot.
     coordinator.store.control('pause')
+    coordinator.pipeline.pause()
     threading.Thread(target=coordinator.background, daemon=True).start()
     serve(create_app(coordinator), config.get('bind', '0.0.0.0'), config.get('port', 8088),
           config['tls_certificate'], config['tls_key'])

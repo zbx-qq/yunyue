@@ -42,6 +42,10 @@ class AccountRunner:
                                             page_creation_result=row['page_creation_result'])
                 else:
                     self.sheet.write_result(email, number, row['completed_on'])
+                from account_creation.ad_account_id import load_result
+                ad = load_result(row['environment_id'], email=email)
+                if ad is not None and ad.status == 'verified':
+                    self.sheet.write_ad_account_id(email, ad.account_id, number)
                 self.store.reported(row['task_id'])
             except Exception:
                 # 保留 completed；异常/网络重试绝不回到 execute，不存第三方错误原文。

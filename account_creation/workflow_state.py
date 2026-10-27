@@ -9,7 +9,7 @@ from pathlib import Path
 from account_creation.registration import RegistrationReviewRequired
 from account_creation.completion_date import beijing_today, valid_completion_date
 from shared.paths import PROJECT_ROOT
-from account_creation.page_restriction import RESTRICTIONS, NAME_RESTRICTION
+from account_creation.page_restriction import RESTRICTIONS, NAME_RESTRICTIONS
 from account_creation.page_submit_fallback import EXHAUSTED_REASON, valid_screenshot_path, valid_screenshot_file
 
 
@@ -43,7 +43,7 @@ class WorkflowState:
                 r = self.record
                 if (not isinstance(r, dict) or not {'version', 'identity', 'steps', 'meta'} <= set(r)
                         or set(r) - {'version', 'identity', 'steps', 'meta', 'optional', 'completed_on',
-                                     'page_required', 'page_creation'}
+                                     'page_required', 'page_creation', 'personal_completed_on'}
                         or type(r['version']) is not int or r['version'] != 1 or r['identity'] != identity
                         or not isinstance(r['steps'], dict) or not isinstance(r['meta'], dict)
                         or any(k not in STEPS or v not in ('attempting', 'done', 'skipped')
@@ -57,6 +57,9 @@ class WorkflowState:
                 # 旧版记录没有可选提示处理状态，兼容读取，不改动原步骤顺序。
                 r.setdefault('optional', {})
                 r.setdefault('completed_on', None)
+                if r.get('personal_completed_on') is not None and (
+                        not valid_completion_date(r['personal_completed_on']) or r['steps'].get('home') != 'done'):
+                    raise ValueError
                 # 历史home已完成的记录继续只收尾；未完成记录随生产调用升级。
                 r.setdefault('page_required', bool(require_page_creation) and r['steps'].get('home') != 'done')
                 r.setdefault('page_creation', {'steps': {}, 'page_id': None})
@@ -88,7 +91,7 @@ class WorkflowState:
                     raise ValueError
                 if p['restriction'] and (not r['page_required'] or r['steps'].get('home') != 'done'
                         or (p['steps'].get('submit') != 'attempting' and
-                            not (p['restriction'] == NAME_RESTRICTION and p['steps'].get('submit') is None
+                            not (p['restriction'] in NAME_RESTRICTIONS and p['steps'].get('submit') is None
                                  and all(p['steps'].get(s) == 'done' for s in PAGE_STEPS[:6])))
                         or p['page_id'] is not None
                         or any(s in p['steps'] for s in PAGE_STEPS[7:])
@@ -127,6 +130,13 @@ class WorkflowState:
 
     def status(self, step):
         return self.record['steps'].get(step)
+
+    def finish_personal(self):
+        if any(not _completed(step, self.status(step)) for step in STEPS):
+            raise RegistrationReviewRequired('个人流程尚未完成，未记录个人完成日')
+        if not self.record.get('personal_completed_on'):
+            self._save({**self.record, 'personal_completed_on': self.record.get('completed_on') or beijing_today()})
+        return self.record['personal_completed_on']
 
     def mark(self, step, status='done'):
         if (step not in STEPS or status not in ('attempting', 'done', 'skipped')
@@ -188,7 +198,7 @@ class WorkflowState:
         p = self.record['page_creation']
         if (reason not in RESTRICTIONS or not self.record['page_required'] or self.status('home') != 'done'
                 or (self.page_status('submit') != 'attempting' and
-                    not (reason == NAME_RESTRICTION and self.page_status('submit') is None))
+                    not (reason in NAME_RESTRICTIONS and self.page_status('submit') is None))
                 or p['page_id'] is not None
                 or any(self.page_status(s) != 'done' for s in PAGE_STEPS[:6])
                 or any(s in p['steps'] for s in PAGE_STEPS[7:])):

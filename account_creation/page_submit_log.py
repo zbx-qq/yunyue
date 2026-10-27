@@ -36,6 +36,7 @@ EVENTS = {
     'platform_account_too_new': '捕获平台提示：账号太新',
     'platform_too_many_pages': '捕获平台提示：近期创建尝试过多',
     'platform_generic_location_name': '捕获平台提示：主页名称被判为通用地名，不允许创建',
+    'platform_already_managed_page_name': '捕获平台提示：已管理同名主页，不允许使用原名称创建',
     'platform_creation_error': '捕获平台提示：其他主页创建错误',
     'restriction_recorded': '已按原规则保存无法创建主页结果',
     'resume_check': '恢复原提交断点，先核查Step1或平台拒绝，再按预算重新点击',

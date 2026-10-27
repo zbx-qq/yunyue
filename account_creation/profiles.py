@@ -353,7 +353,23 @@ class AdsPowerProfileClient:
         if not isinstance(body, dict) or type(body.get("code")) is not int:
             raise failure('invalid_response')
         if body['code'] != 0:
-            raise failure('api_rejected', code=body['code'] if abs(body['code']) <= 10**9 else None)
+            error = failure('api_rejected', code=body['code'] if abs(body['code']) <= 10**9 else None)
+            # Keep the remote response private; classify common startup blockers only.
+            message = str(body.get('msg', '')).casefold()
+            hints = {
+                'kernel': ('kernel', '内核', 'browser core'),
+                'download': ('download', '下载'),
+                'permission': ('permission', '权限', '授权', 'access denied'),
+                'already_open': ('already open', '已打开', '正在使用', 'being used'),
+                'parameters': ('parameter', '参数'),
+                'synchronization': ('synchron', '同步'),
+                'not_found': ('not exist', 'not found', '不存在'),
+                'upgrade': ('upgrade', 'update', '升级', '更新'),
+                'network': ('network', '网络', 'proxy', '代理'),
+                'login': ('login', '登录'),
+            }
+            error.startup_hints = [kind for kind, terms in hints.items() if any(term in message for term in terms)]
+            raise error
         data = body.get("data")
         ws = data.get("ws") if isinstance(data, dict) else None
         endpoint = ws.get("puppeteer") if isinstance(ws, dict) else None

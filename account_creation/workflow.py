@@ -1,5 +1,6 @@
 """注册后持久化续跑。页面证据优先于点击返回值；含糊写入不重发。"""
 import hmac
+import os
 import re
 import time
 from urllib.parse import urljoin, urlsplit
@@ -143,9 +144,11 @@ def confirm_profile(page, name, operations):
 
 
 class Workflow:
+    personal_only = False
     def __init__(self, environment_id, registration, data, avatar_store, cover_store, operations,
                  *, base_url, api_key, state=None, current_profile_name=None):
         self.environment_id, self.registration, self.data = environment_id, registration, data
+        self.personal_only = os.environ.get('YUNYUE_PERSONAL_ONLY') == '1'
         self.avatar_store, self.cover_store, self.op = avatar_store, cover_store, operations
         self.name = f'{data.first_name} {data.last_name}'
         if current_profile_name is not None:
@@ -200,10 +203,26 @@ class Workflow:
         self.cover = None if self.state.status('cover') == 'done' else self.cover_store.reserve(self.environment_id)
         self.images_prepared = True
 
+    def restore_login_page(self,page,context):
+        from account_creation.login_recovery import restore_login
+        def saved_key():
+            # This callback is only invoked on a verified authenticator-code login form.
+            return self._saved_key() if self.state.status('remark')=='done' else None
+        return restore_login(page,context,self.environment_id,self.data.email,self.data.password,self.name,
+                             key_provider=saved_key)
+
     def _recover_registration(self, context):
-        page = recover_page(context, self.name, pending_entry=self.state.status('entry') == 'attempting',
+        from account_creation.login_recovery import is_login_page
+        logins=[p for p in context.pages if not p.is_closed() and is_login_page(p)]
+        if len(logins)>1:
+            raise RegistrationReviewRequired('存在多个原账号登录表单，未猜测或重复登录')
+        if logins:
+            page=self.restore_login_page(logins[0],context)
+        else:
+            page = recover_page(context, self.name, pending_entry=self.state.status('entry') == 'attempting',
                             returning_home=self.state.status('done') == 'done' and self.state.status('home') != 'done',
                             pending_next=self.state.status('next') == 'attempting')
+            if is_login_page(page):page=self.restore_login_page(page,context)
         # A restarted browser may restore the home page rather than the profile/settings page.
         # Only non-submitting navigation is reconstructed, after checking this account first.
         from account_creation.recovery import is_reopening
@@ -405,6 +424,9 @@ class Workflow:
                            'workflow', source=error) from None
 
     def _run_flow(self, context, *, login, target_business=None):
+        if self.personal_only and self.state.status('home') == 'done':
+            self.state.finish_personal()
+            return self.result('resumed')
         # 主页创建期间不能再用个人主页/2FA恢复器猜页面，也不能重开邀请或读取图片。
         if self.state.status('home') == 'done' and self.state.record['page_required']:
             if self.state.page_status('verify') == 'done' or self.state.record['page_creation']['restriction']:
@@ -597,21 +619,24 @@ class Workflow:
         return self._finish_page(page, status)
 
     def _finish_page(self, page, status):
+        if self.personal_only:
+            self.state.finish_personal()
+            return self.result(status)
         if self.state.record['page_required']:
             run_page_creation(page, self.name, self.state)
         return self.result(status)
 
     def result(self, status):
         restriction = self.state.record['page_creation']['restriction']
-        if self.state.record['page_required'] and self.state.page_status('verify') != 'done' and not restriction:
+        if not self.personal_only and self.state.record['page_required'] and self.state.page_status('verify') != 'done' and not restriction:
             raise RegistrationReviewRequired('公共主页尚未完成核查，不能返回完整成功结果')
         return self.op.WebmailLoginResult(
             self.environment_id, status, 'opened', 'submitted_needs_review', 'opened',
             'saved', 'saved', 'opened', 'clicked', 'clicked',
             'not_required' if self.state.status('password') == 'skipped' else 'clicked', 'clicked',
             'read', self.key, 'verified', 'filled', 'clicked', 'clicked', 'opened',
-            completed_on=self.state.record.get('completed_on'),
-            page_creation_status=('unavailable' if restriction else 'verified') if self.state.record['page_required'] else None,
+            completed_on=self.state.record.get('personal_completed_on') if self.personal_only else self.state.record.get('completed_on'),
+            page_creation_status=('unavailable' if restriction else 'verified') if self.state.record['page_required'] and not self.personal_only else None,
             page_creation_restriction=restriction,
             page_id=self.state.record['page_creation']['page_id'],
-            page_creation_required=self.state.record['page_required'])
+            page_creation_required=self.state.record['page_required'] and not self.personal_only)

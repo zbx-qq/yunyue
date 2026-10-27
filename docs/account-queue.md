@@ -8,7 +8,7 @@
 
 指定行手动入口在读取重试耗尽后记录`source_read_paused`，结束领取并让原调度器收齐在途账号的结果和原关闭重试，不再直接抛异常跳过这些结果；剩余账号保持pending。运行记录最终为`paused_source_unavailable`、退出码3，区别全部完成；网络恢复后用户手动执行剩余范围。首次预检查读取失败时不会入队或启动。每批3条/10秒、业务20秒/追加3次、环境和断点防重保持，改代码不启动任务。
 
-线上现有Google脚本/表格在回填后会自动将E列改为DONE，用户于2026-10-23确认这是预期行为；本地客户端仍仅发送F/G及可选H字段，不新增status写参数。仓库脚本的E只读约束描述的是本地接口，不代表线上自定义自动化不会改变E。
+线上E列由表格公式自动计算，接口不写status。2026-10-27已确认原公式按G列环境编号非空判DONE，因此单独补编号也会误标完成。仅补编号且保持NEW时，应将E2公式改为按H列完成日期判断：`=MAP(A2:A, H2:H, LAMBDA(a, d, IF(a="", "", IF(d<>"", "DONE", "NEW"))))`。这一公式需用户在原表修改；不能以客户端未写status就保证状态不变。
 
 指定行未执行队列续接（2026-10-22）：原整批入队后退出，后续可用相同`--start-row/--count --execute`继续其中尚未开始的范围，不加`--retry-existing`。仅允许原记录为pending、环境为空、资料摘要一致、原加密载荷仍在且业务索引没有任何准备/创建记录；不会删除或重新入队替换原身份。已创建/失败/完成或其他running仍停止核查，失败原环境续跑仍用原`--retry-existing`，三条一批/十秒及重试策略不变。
 
@@ -34,9 +34,11 @@
 | C name | 两个词的名、姓，作为 `config.full_name` |
 | D ip | 用户确认的 SOCKS5 `主机:端口:用户名:密码`，凭据可同时为空 |
 | E status | 只筛选严格等于 `NEW`，从不修改 |
-| F adsPower编号 | 只有空白才入队；全流程完成后写 AdsPower `serial_number` |
-| G 完成时间 | 首次全流程完成日期，显示为 `2026年10月20日`，无时分秒 |
-| H Page | 用户指定表头；平台明确提示账号太新/近期创建过多时填写`无法创建主页`，同时回填F/G；E不动 |
+| F accountId | 广告账户ID，本次适配只读，不采集或回填 |
+| G adsPower编号 | 只有空白才入队；全流程完成后写 AdsPower `serial_number` |
+| H 完成时间 | 首次全流程完成日期，显示为 `2026年10月20日`，无时分秒 |
+| I Page | 明确拒绝结束时填写`无法创建主页`，同时回填编号/日期；E不动 |
+| J cookies | 本接口不返回、不修改 |
 
 ## Google 接口升级
 
@@ -48,8 +50,8 @@
 - `action=read_pending`：鉴权后只返回 `NEW` 且编号为空的候选，包含 `email_password` 和 `proxy`，供创建使用。
 - `action=update`：按邮箱接收 `updates.adsPowerId/completed_on`，可选`page_creation_result`只允许`无法创建主页`；不允许写status。编号必须为正整数串，日期为有效 `YYYY-MM-DD`。
 - 三种响应均包含 `apiVersion=v5` 和 `source=表格ID/工作表名`，客户端核对来源后才导入；v4 不能替代 v5 完成日期确认。
-- 按邮箱在整表唯一定位，不信任行号；普通结果写入F:G，明确限制结果一次写入F:H，E和其他账号资料不写。相同结果重试成功，既有不同编号、日期或H列结果拒绝覆盖。H1空白时自动填`Page`，兼容已存在的`Page`或旧`主页创建结果`且不改名，其他表头或无表头但包含其他数据时停止，不覆盖。
-- G 列写入真正的表格日期值并仅显示年月日；按表格时区解析调用方给出的日历日期，不用回填当下时间推算日期。
+- 按表头定位各字段并按邮箱唯一定位，不信任行号；当前普通结果写G:H，明确限制结果写G:H:I。协议仍v5，Python客户端无需修改。兼容旧布局和列调序；相同结果重试幂等，不同既有结果拒绝覆盖。表头缺失/重复停止，Page需明确表头，不再自动向旧H列添加或改名。accountId、cookies、status及其他资料不写；保留原项目自动DONE等其他逻辑。
+- 完成时间列（当前H）写入真正日期值并仅显示年月日；按表格时区解析首次完成日，不用回填时钟推算。
   实现使用 Google 官方 [parseDate](https://developers.google.com/apps-script/reference/utilities/utilities#parsedatedate,-timezone,-format)
   及 [setNumberFormat](https://developers.google.com/apps-script/reference/spreadsheet/range#setnumberformatnumberformat)。
 - 待创建邮箱与表中任意另一行重复时，整次候选读取拒绝，避免先创建后发现无法定位回填。

@@ -8,7 +8,9 @@ from account_creation.page_submit_fallback import EXHAUSTED_REASON
 
 
 NAME_RESTRICTION = 'generic_location_name'
-PLATFORM_RESTRICTIONS = {'account_too_new', 'too_many_pages', NAME_RESTRICTION}
+DUPLICATE_NAME_RESTRICTION = 'already_managed_page_name'
+NAME_RESTRICTIONS = {NAME_RESTRICTION, DUPLICATE_NAME_RESTRICTION}
+PLATFORM_RESTRICTIONS = {'account_too_new', 'too_many_pages'} | NAME_RESTRICTIONS
 RESTRICTIONS = PLATFORM_RESTRICTIONS | {EXHAUSTED_REASON}
 UNAVAILABLE = '无法创建主页'
 
@@ -45,10 +47,21 @@ _INSTALL = r'''({key, initial}) => {
           const ids = (inputs[0].getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
           const descriptions = ids.map(id => document.getElementById(id)).filter(e =>
             visible(e) && forms[0].contains(e));
-          if (descriptions.some(e => /^Pages with generic location names are not allowed\. The name you have chosen is too similar to .+\.$/.test(
-              e.textContent.replace(/\s+/g,' ').trim()))) {
-            state.reason = state.error = 'generic_location_name';
-            return;
+          for (const description of descriptions) {
+            const text = description.textContent.replace(/\s+/g,' ').trim();
+            let reason = null;
+            if (/^Pages with generic location names are not allowed\. The name you have chosen is too similar to .+\.$/.test(text)) {
+              reason = 'generic_location_name';
+            } else {
+              const duplicate = /^It looks like you already manage a Page named (.+)\. Please choose a different name\.$/.exec(text);
+              if (duplicate && duplicate[1] === inputs[0].value.replace(/\s+/g,' ').trim()) {
+                reason = 'already_managed_page_name';
+              }
+            }
+            if (reason) {
+              state.reason = state.error = reason;
+              return;
+            }
           }
         }
       }

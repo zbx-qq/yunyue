@@ -10,7 +10,7 @@ from account_creation.page_creation import PageCreationReviewRequired
 from account_creation.two_factor_dom import active_elements
 from account_creation.profile_navigation import profile_button, profile_menu, own_profile_links, valid_own_profile_link
 from account_creation.workflow_state import PAGE_STEPS
-from account_creation.page_restriction import watch_refusal, NAME_RESTRICTION
+from account_creation.page_restriction import watch_refusal, NAME_RESTRICTIONS
 from account_creation.page_submit_log import PageSubmitLog
 from account_creation.api_diagnostics import attach_diagnostic
 from account_creation.registration import RegistrationReviewRequired
@@ -104,7 +104,7 @@ def _run_submit(page, name, state, status, timeout):
             step1_visible = active_elements(page.get_by_text('Step 1 of 5', exact=True)).count() > 0
             retry = (status == 'attempting' and not step1_visible
                      and not watch.snapshot()['restriction'] and submission_retry_allowed())
-            if (status is None or retry) and watch.snapshot()['restriction'] != NAME_RESTRICTION:
+            if (status is None or retry) and watch.snapshot()['restriction'] not in NAME_RESTRICTIONS:
                 if retry:
                     log('retry_click')
                 else:
@@ -130,7 +130,7 @@ def _run_submit(page, name, state, status, timeout):
         except (PlaywrightError, AssertionError, RegistrationReviewRequired) as error:
             snapshot = watch.snapshot()
             if (not snapshot['restriction'] or
-                    state.page_status('submit') != 'attempting' and snapshot['restriction'] != NAME_RESTRICTION):
+                    state.page_status('submit') != 'attempting' and snapshot['restriction'] not in NAME_RESTRICTIONS):
                 _submit_observation(log, snapshot)
                 diagnostic = getattr(error, 'diagnostic', None)
                 if diagnostic and diagnostic.stage == 'page_submit' and diagnostic.reason != 'page_submit_click_uncertain':

@@ -191,6 +191,35 @@ def login_webmail_page(page, credentials, *, timeout_ms=30000):
         raise WebmailLoginError("邮箱页面操作或浏览器连接失败，请查看保留的浏览器页面") from None
 
 
+def run_profile_workflow(workflow, context, credentials, *, target_business=None):
+    """Collect on verified personal sessions even after failure; never replace the original failure."""
+    from account_creation.ad_account_id import collect, collect_after_failure
+    try:
+        allow_facebook_notifications(context)
+        for existing in context.pages:
+            parsed = urlsplit(existing.url)
+            if f'{parsed.scheme}://{parsed.netloc}' in FACEBOOK_ORIGINS:
+                ensure_facebook_notifications_ready(existing)
+        result = workflow.run(context, login=lambda p: login_webmail_page(p, credentials),
+                              target_business=target_business)
+    except Exception:
+        try:
+            collect_after_failure(context, workflow.environment_id, credentials.email, workflow.name,
+                                  workflow.registration.record['status'],
+                                  restore_login=lambda page:workflow.restore_login_page(page,context))
+        except Exception:
+            # In particular, a secondary browser/disk error must not hide the failed business step.
+            pass
+        raise
+    try:
+        collect(context, workflow.environment_id, credentials.email, retry=True)
+    except Exception:
+        # Personal completion is independent of the optional read/durable ID delivery.
+        # Any durable reading marker/verified ID remains available to the separate queue.
+        pass
+    return result
+
+
 def login_webmail_in_environment(environment_id, config=None, *, base_url=profiles.DEFAULT_BASE_URL, api_key=None,
                                 open_invitation=False, target_business=None, submit_profile=False,
                                 avatar_directory=DEFAULT_AVATAR_DIRECTORY,
@@ -248,15 +277,15 @@ def login_webmail_in_environment(environment_id, config=None, *, base_url=profil
                     if not browser.contexts:
                         raise attach_diagnostic(BrowserConnectionError('浏览器没有可用上下文，未提交登录'),
                                                 'browser_connect', 'context_missing')
+                    if submit_profile:
+                        return run_profile_workflow(workflow, browser.contexts[0], credentials,
+                                                    target_business=target_business)
                     if open_invitation:
                         allow_facebook_notifications(browser.contexts[0])
                         for existing in browser.contexts[0].pages:
                             parsed = urlsplit(existing.url)
                             if f'{parsed.scheme}://{parsed.netloc}' in FACEBOOK_ORIGINS:
                                 ensure_facebook_notifications_ready(existing)
-                    if submit_profile:
-                        return workflow.run(browser.contexts[0], login=lambda p: login_webmail_page(p, credentials),
-                                            target_business=target_business)
                     page = bounded_browser_call(browser.contexts[0], "new_page", timeout=10)
                     bounded_browser_call(page, "bring_to_front", timeout=5)
                     status = login_webmail_page(page, credentials)

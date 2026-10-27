@@ -121,11 +121,16 @@ def finalize_failure(account, options, database, result, directory, capture=None
             except Exception:
                 snapshot['screenshot_error'] = '当前环境画面不可读取，原断点已保存'
             save()
-            try:
-                batch.BatchClient(options.base_url).close_completed(environment)
-                metadata['window_closed'] = True
-            except Exception:
-                snapshot['close_error'] = '原环境关闭尚未确认，保留占用并仅重试关闭'
+            if result.outcome == 'close_pending':
+                # execute_with_retries already consumed this round's close budget.
+                # Evidence finalization must not issue a fifth stop call.
+                snapshot['close_error'] = '本轮关闭重试预算已用完，保留占用等待明确重试'
+            else:
+                try:
+                    batch.BatchClient(options.base_url).close_completed(environment)
+                    metadata['window_closed'] = True
+                except Exception:
+                    snapshot['close_error'] = '原环境关闭尚未确认，保留占用并仅重试关闭'
             save()
     return replace(result, recovery=metadata,
                    outcome='completed' if result.outcome == 'close_pending' and metadata['window_closed'] else result.outcome)

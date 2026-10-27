@@ -539,6 +539,102 @@ class PageWorkflowBrowserTests(unittest.TestCase):
         self.assertIsNotNone(loaded.record['completed_on'])
         self.assertIsNone(loaded.first_unfinished())
 
+    def duplicate_name_refusal(self):
+        self.page.evaluate('''name => {
+            const input=document.getElementById('page-name');
+            input.setAttribute('aria-invalid','true');
+            input.setAttribute('aria-describedby','name-error');
+            const error=document.createElement('div');error.id='name-error';
+            error.textContent='It looks like you already manage a Page named '+name+
+                '. Please choose a different name.';
+            input.closest('label').after(error);
+            document.getElementById('submit').disabled=true;
+        }''', NAME)
+
+    def test_duplicate_managed_name_on_resume_finishes_without_click_or_replay(self):
+        self.pending_submit()
+        page_workflow.dom.prepare_page_creation_form(self.page,NAME,status='prepared',timeout_ms=300)
+        self.duplicate_name_refusal()
+        with page_submit_fallback.page_submission_attempt(0,3,{'failed_checks':0}), \
+                patch.object(Locator,'click',side_effect=AssertionError('No replay after explicit refusal')):
+            self.assertIsNone(self.run_pages())
+            self.assertIsNone(self.run_pages())
+        loaded=self.state()
+        self.assertEqual(loaded.record['page_creation']['restriction'],'already_managed_page_name')
+        self.assertEqual(loaded.page_status('submit'),'attempting')
+        self.assertIsNone(loaded.page_status('verify'))
+        self.assertIsNone(loaded.record['page_creation']['page_id'])
+        self.assertIsNotNone(loaded.record['completed_on'])
+        self.assertIsNone(loaded.first_unfinished())
+        self.assertIn('platform_already_managed_page_name',[e['event'] for e in self.submit_log()])
+        self.assertNotIn(NAME,json.dumps(self.submit_log()))
+        obj=object.__new__(workflow.Workflow)
+        obj.state,obj.name,obj.environment_id,obj.key,obj.op=loaded,NAME,'offline-env',None,webmail
+        result=obj.run(SimpleNamespace(pages=[]),login=MagicMock(side_effect=AssertionError('No registration')))
+        self.assertEqual((result.page_creation_status,result.page_creation_restriction,result.page_id),
+                         ('unavailable','already_managed_page_name',None))
+
+    def test_duplicate_managed_name_before_submit_in_new_form_does_not_fabricate_click(self):
+        self.new_creation_labels()
+        self.pending_submit()
+        page_workflow.dom.prepare_page_creation_form(self.page,NAME,status='prepared',timeout_ms=300)
+        state=self.state();progress=state.record['page_creation']
+        state._save({**state.record,'page_creation':{**progress,
+            'steps':{k:v for k,v in progress['steps'].items() if k!='submit'}}})
+        self.duplicate_name_refusal()
+        with patch.object(Locator,'click',side_effect=AssertionError('Disabled Create Page must not be clicked')):
+            self.assertIsNone(self.run_pages())
+        loaded=self.state()
+        self.assertIsNone(loaded.page_status('submit'))
+        self.assertEqual(loaded.record['page_creation']['restriction'],'already_managed_page_name')
+        self.assertIsNotNone(loaded.record['completed_on'])
+        self.assertIsNone(loaded.first_unfinished())
+        self.assertEqual(self.page.locator('#page-name').input_value(),NAME)
+
+    def test_duplicate_name_requires_exact_message_name_and_associated_visible_invalid_field(self):
+        from account_creation.page_restriction import watch_refusal
+        for case in ('hidden','unrelated','valid_input','wrong_name','other_error','outside_form','multiple_forms'):
+            with self.subTest(case=case):
+                self.page.evaluate("show('form')")
+                self.page.locator('#page-name').fill(NAME)
+                self.duplicate_name_refusal()
+                self.page.evaluate('''kind=>{
+                    const input=document.getElementById('page-name'),error=document.getElementById('name-error');
+                    if(kind==='hidden')error.hidden=true;
+                    if(kind==='unrelated')input.removeAttribute('aria-describedby');
+                    if(kind==='valid_input')input.setAttribute('aria-invalid','false');
+                    if(kind==='wrong_name')error.textContent=error.textContent.replace(input.value,'Another Person');
+                    if(kind==='other_error')error.textContent='Please enter a Page name.';
+                    if(kind==='outside_form')document.body.append(error);
+                    if(kind==='multiple_forms'){
+                        const other=document.createElement('div');other.setAttribute('role','main');
+                        other.setAttribute('aria-label','Page creation form');other.textContent='Other form';
+                        document.getElementById('app').append(other);
+                    }
+                }''',case)
+                with watch_refusal(self.page,recovering=True) as watch:
+                    self.assertIsNone(watch.reason())
+
+    def test_duplicate_name_arriving_before_submit_is_observed_and_latched(self):
+        from account_creation.page_restriction import watch_refusal
+        self.pending_submit()
+        page_workflow.dom.prepare_page_creation_form(self.page,NAME,status='prepared',timeout_ms=300)
+        with watch_refusal(self.page) as watch:
+            self.duplicate_name_refusal()
+            watch.wait(300)
+            self.page.locator('#name-error').evaluate('e=>e.remove()')
+            self.assertEqual(watch.reason(),'already_managed_page_name')
+
+    def test_duplicate_name_for_different_task_cannot_finish(self):
+        self.pending_submit()
+        page_workflow.dom.prepare_page_creation_form(self.page,NAME,status='prepared',timeout_ms=300)
+        self.duplicate_name_refusal()
+        self.page.locator('#page-name').fill('Another Person')
+        self.page.locator('#name-error').evaluate("e=>e.textContent=e.textContent.replace('Sample Person','Another Person')")
+        with self.assertRaises(PageCreationReviewRequired):
+            self.run_pages()
+        self.assertIsNone(self.state().record['completed_on'])
+
     def test_name_refusal_requires_visible_error_associated_with_invalid_input(self):
         from account_creation.page_restriction import watch_refusal
         for case in ('hidden','unrelated','valid_input','other_error'):

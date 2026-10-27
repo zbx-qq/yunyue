@@ -140,15 +140,30 @@ def report_result(client, adapter, task, result, outbox):
                'batch_id': task['batch_id'], 'recovery': result.recovery,
                'environment': result.environment, 'completed_on': result.completed_on,
                'page_result': result.page_creation_result, 'reason': result.reason}
+    if result.environment:
+        from dataclasses import asdict
+        from account_creation.ad_account_id import load_result
+        ad = load_result(result.environment, email=task.get('config', {}).get('remark'))
+        if ad is not None:
+            payload['ad_account'] = asdict(ad)
     payload['stage'] = current_stage(result.environment)
     if result.diagnostic:
         from account_creation.api_diagnostics import ApiDiagnostic
         payload['reason'] = ApiDiagnostic.decode(result.diagnostic).describe()
-    if result.outcome in {'completed', 'close_pending'}:
+    if result.outcome in {'completed', 'close_pending'} or payload.get('ad_account', {}).get('status') == 'verified':
         try:
             payload['serial'] = adapter.query_environment(environment_id=result.environment)['serial_number']
         except Exception:
             payload['serial'] = None
+    if result.environment:
+        try:
+            from account_creation.pipeline_proof import read_proof
+            payload['pipeline_proof'] = read_proof({'environment':result.environment,
+                'email':task['config']['remark'],'name':task['config']['full_name']},adapter.store.database)
+            payload['pipeline_proof']['source_closed'] = (result.outcome == 'completed'
+                or bool(result.recovery and result.recovery.get('window_closed') is True))
+        except Exception:
+            pass  # Missing proof leaves independent jobs blocked, never guessed.
     save_outbox(client, payload, outbox)
 
 
@@ -227,6 +242,8 @@ def validate_original_binding(adapter, task):
 
 def run_job(config, job_file):
     os.environ['YUNYUE_CLUSTER_JOB'] = str(job_file)
+    if config.get('personal_only') is True:
+        os.environ['YUNYUE_PERSONAL_ONLY'] = '1'
     os.environ['ADSPOWER_API_KEY'] = _read_api_key_file(config['execution']['api_key_file'])
     adapter = load_adapter(config['adapter'], config['execution'])
     adapter._require_original_store()
@@ -236,6 +253,14 @@ def run_job(config, job_file):
     for task in tasks:
         task['config']['group_id'] = config['group_id']
         validate_original_binding(adapter, task)
+        if task.get('known_ad_account_id') and task.get('environment'):
+            from account_creation.ad_account_id import AdAccountResult,load_result,save_result,account_id
+            previous=load_result(task['environment'],email=task['config']['remark'])
+            value=account_id(task['known_ad_account_id'])
+            if previous and previous.status=='verified' and previous.account_id!=value:
+                raise NodeError('原广告ID与中央已核实结果不一致')
+            if not previous or previous.status!='verified':
+                save_result(task['environment'],task['config']['remark'],AdAccountResult('verified',value))
     client = NodeClient(config)
     remaining = []
     for task in tasks:
@@ -289,6 +314,8 @@ def current_stage(environment):
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
         steps = data.get('steps', {})
+        if data.get('personal_completed_on') and steps.get('home')=='done':
+            return '个人流程完成 / 广告ID采集与关闭环境'
         for step, label in STAGES.items():
             if steps.get(step) not in {'done', 'skipped'}:
                 return label
@@ -499,6 +526,17 @@ class Agent:
                 self.last_error = '节点操作待恢复，保留全部原任务和环境'
             self.stop.wait(5)
 
+    def claim_keepalive(self):
+        """Keep liveness independent of serialized, potentially slow source reads."""
+        while not self.stop.wait(5):
+            if self.pending_claim is None:
+                continue
+            try:
+                self.client.call('/worker/heartbeat', self.status())
+            except Exception:
+                # The claim loop owns errors, stop commands and business execution.
+                pass
+
     def monitor_ips(self):
         while not self.stop.is_set():
             self.ip_wakeup.wait(60)
@@ -572,6 +610,32 @@ def agent_app(agent):
     def health():
         return jsonify(agent.status())
 
+    @app.post('/pipeline/proofs')
+    def pipeline_proofs():
+        from account_creation.pipeline_proof import read_proof
+        items=(request.get_json() or {}).get('items')
+        if not isinstance(items,list) or not 1<=len(items)<=100 or agent.adapter is None:
+            return jsonify(error='原节点未就绪或请求无效'),409
+        results=[]
+        for item in items:
+            try:
+                proof=read_proof(item,agent.adapter.store.database)
+                results.append({'id':item['id'],'proof':proof})
+            except Exception:
+                results.append({'id':item.get('id'),'error':'原账号、环境或断点未能核对'})
+        return jsonify(results=results)
+
+    @app.post('/pipeline/source-closed')
+    def pipeline_source_closed():
+        environment=(request.get_json() or {}).get('environment')
+        if not isinstance(environment,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,100}',environment) or agent.adapter is None:
+            return jsonify(closed=False)
+        try:
+            data=agent.adapter.client._remark_request('GET','/api/v1/browser/active',params={'user_id':environment})
+            return jsonify(closed=data.get('status')=='Inactive')
+        except Exception:
+            return jsonify(closed=False)
+
     @app.get('/logs')
     def logs():
         paths = [agent.root / 'agent.log'] + sorted(agent.root.glob('batch-*.log'), key=lambda p: p.stat().st_mtime)[-1:]
@@ -623,6 +687,7 @@ def main():
             return
         print('节点基础服务已启动；单机最多3条，等待管理页面明确启动', flush=True)
         threading.Thread(target=agent.loop, daemon=True).start()
+        threading.Thread(target=agent.claim_keepalive, daemon=True).start()
         threading.Thread(target=agent.monitor_ips, daemon=True).start()
         serve(agent_app(agent), config.get('bind', '0.0.0.0'), config.get('port', 8089),
               config['tls_certificate'], config['tls_key'])
